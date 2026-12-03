@@ -43,20 +43,25 @@ def load_session(path):
     return cookie.strip(), user_agent.strip()
 
 
-def session_is_expired(cookie):
+def session_expires_at(cookie):
     for pair in cookie.split(";"):
         name, _, token = pair.strip().partition("=")
         if name != "secure-token":
             continue
         parts = token.split(".")
         if len(parts) != 3:
-            return False
+            return None
         payload = parts[1] + "=" * (-len(parts[1]) % 4)
         try:
             claims = json.loads(base64.urlsafe_b64decode(payload))
         except ValueError:
-            return False
+            return None
         expiry = claims.get("exp") if isinstance(claims, dict) else None
-        # A future expiry does not establish that Bybit still accepts the session.
-        return type(expiry) in (int, float) and 0 <= expiry <= time.time()
-    return False
+        return expiry if type(expiry) in (int, float) and 0 <= expiry < float("inf") else None
+    return None
+
+
+def session_is_expired(cookie):
+    # A future expiry does not establish that Bybit still accepts the session.
+    expiry = session_expires_at(cookie)
+    return expiry is not None and expiry <= time.time()

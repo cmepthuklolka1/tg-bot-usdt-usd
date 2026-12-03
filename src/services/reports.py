@@ -13,6 +13,7 @@ from pydantic import TypeAdapter
 
 from ..config import config
 from ..domain.models import CBRFRate, BestChangeRates, P2PItem, PositivePrice, ExchangeRateReport, RateSection
+from ..utils.bybit_session import load_session, session_expires_at
 from ..utils.http import classify_error
 from ..utils.storage import UserSettingsStorage, DISPLAY_DEFAULTS, _write_json_atomic
 from .abcex import fetch_abcex_prices
@@ -228,9 +229,23 @@ async def generate_rates_report(user_id=None):
     return report.format_for_telegram()
 
 
+async def check_bybit_session_expiry():
+    try:
+        cookie, _ = load_session(config.bybit_session_path)
+    except (OSError, ValueError, AttributeError):
+        return
+    expiry = session_expires_at(cookie)
+    if expiry is not None:
+        await monitor.notify_bybit_session_expiry(expiry)
+
+
 async def recovery_task():
     while True:
         await asyncio.sleep(config.recovery_interval)
+        try:
+            await check_bybit_session_expiry()
+        except Exception as error:
+            logger.warning("source=bybit_session error_kind=%s", type(error).__name__)
         try:
             if monitor.needs_recovery("antarctic") or monitor.needs_recovery("antarctic_tokens"):
                 await collector.get("antarctic", fetch_antarctic_quote, force=True)
