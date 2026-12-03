@@ -17,7 +17,7 @@ def release_environment(source=None):
     env = dict(os.environ if source is None else source)
     env.update(BOT_TOKEN="123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi", ADMIN_ID="1",
                BOT_ENV_FILE=os.devnull, PYTHONDONTWRITEBYTECODE="1")
-    for key in ("RUNTIME_STATE_PATH", "ANTARCTIC_TOKENS_PATH", "WHITELIST_PATH", "PINNED_MESSAGES_PATH", "USER_SETTINGS_PATH", "BANNED_SELLERS_PATH"):
+    for key in ("RUNTIME_STATE_PATH", "ANTARCTIC_TOKENS_PATH", "BYBIT_SESSION_PATH", "WHITELIST_PATH", "PINNED_MESSAGES_PATH", "USER_SETTINGS_PATH", "BANNED_SELLERS_PATH"):
         env.pop(key, None)
     return env
 
@@ -88,7 +88,7 @@ def prepare(base, ref):
 def activate(base, release, version, service, *, unit_root=None, timeout=90):
     if not (release / ".prepared").is_file():
         raise RuntimeError("Release has not passed preparation")
-    for secret in (base / ".env", base / "config/antarctic_tokens.json"):
+    for secret in (base / ".env", base / "config/antarctic_tokens.json", base / "config/bybit_session.json"):
         if secret.exists():
             os.chmod(secret, 0o600)
     directory = (unit_root or Path("/etc/systemd/system")) / (service + ".service.d")

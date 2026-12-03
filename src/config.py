@@ -23,6 +23,7 @@ class Settings(BaseSettings):
 
     # Antarctic Wallet tokens file
     antarctic_tokens_path: Path = Field(default=BASE_DIR / 'config' / 'antarctic_tokens.json')
+    bybit_session_path: Path = Field(default=BASE_DIR / 'config' / 'bybit_session.json')
 
     # Wait configurations for fetching
     pinned_messages_path: Path = Field(default=BASE_DIR / 'config' / 'pinned_messages.json')

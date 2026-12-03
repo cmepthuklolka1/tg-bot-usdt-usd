@@ -33,7 +33,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         fetch = AsyncMock()
         with patch.object(main.collector, "get", fetch):
             await main.warm_sources()
-        self.assertEqual({call.args[0] for call in fetch.call_args_list}, {"cbrf", "antarctic"})
+        self.assertEqual({call.args[0] for call in fetch.call_args_list}, {"cbrf", "antarctic", "bybit"})
 
     async def test_failed_user_does_not_abort_updates_for_others(self):
         pins = Mock()
