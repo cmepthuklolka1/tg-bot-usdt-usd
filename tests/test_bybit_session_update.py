@@ -1,0 +1,135 @@
+import base64
+import json
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+from aiogram import Bot, Dispatcher
+from aiogram.types import CallbackQuery, Message, Update
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+os.environ.setdefault("BOT_TOKEN", "test-token")
+os.environ.setdefault("ADMIN_ID", "1")
+
+from src.handlers import admin, user
+from src.keyboards.menus import get_settings_exchange_keyboard
+from src.services import bybit_session_update as update
+from src.utils.bybit_session import DEFAULT_USER_AGENT, load_session
+
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def fixture_token(expiry):
+    return f"eyJhbGciOiJIUzI1NiJ9.{b64(json.dumps({'exp': expiry}).encode())}.Zml4dHVyZQ"
+
+
+class BybitSessionUpdateTests(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+    def setUp(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = directory / "bybit_session.json"
+        self.enterContext(patch.object(update.config, "bybit_session_path", self.path))
+        (directory / "bybit_update_key.pem").write_bytes(self.key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+        ))
+        self.now = int(time.time())
+        self.previous = json.dumps({"cookie": f"secure-token={fixture_token(self.now + 600)}"}).encode()
+        self.path.write_bytes(self.previous)
+        self.token = fixture_token(self.now + 3600)
+        self.fetch = self.enterContext(patch.object(update, "fetch_bybit_offers", new_callable=AsyncMock))
+
+    def packet(self, token):
+        header = b64(b'{"alg":"RSA-OAEP-256","enc":"A256GCM","typ":"crypto-excurs-bybit+jwe"}')
+        key = AESGCM.generate_key(bit_length=256)
+        nonce = os.urandom(12)
+        wrapped = self.key.public_key().encrypt(
+            key, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
+        )
+        ciphertext = AESGCM(key).encrypt(nonce, token.encode("ascii"), header.encode("ascii"))
+        return ".".join([header, b64(wrapped), b64(nonce), b64(ciphertext[:-16]), b64(ciphertext[-16:])])
+
+    async def test_updates_only_after_listing_request_succeeds(self):
+        async def verify(*, candidate):
+            self.assertEqual(self.path.read_bytes(), self.previous)
+            self.assertEqual(candidate, (f"secure-token={self.token}", DEFAULT_USER_AGENT))
+            return [object(), object()]
+
+        self.fetch.side_effect = verify
+        packet = self.packet(self.token)
+        count, expiry = await update.replace_bybit_session(packet)
+        self.assertEqual(count, 2)
+        self.assertEqual(expiry.timestamp(), self.now + 3600)
+        self.assertEqual(load_session(self.path), (f"secure-token={self.token}", DEFAULT_USER_AGENT))
+        with self.assertRaises(update.BybitUpdateError):
+            await update.replace_bybit_session(packet)
+        self.fetch.assert_awaited_once()
+
+    async def test_failed_bybit_request_preserves_previous_session(self):
+        self.fetch.side_effect = ValueError("sensitive response content")
+        with self.assertLogs(update.logger, level="WARNING") as records:
+            with self.assertRaises(update.BybitUpdateError) as failure:
+                await update.replace_bybit_session(self.packet(self.token))
+        self.assertNotIn("sensitive response content", str(failure.exception))
+        self.assertNotIn("sensitive response content", " ".join(records.output))
+        self.assertEqual(self.path.read_bytes(), self.previous)
+
+    async def test_rejects_plaintext_expired_older_and_tampered_packets(self):
+        parts = self.packet(self.token).split(".")
+        parts[3] = ("B" if parts[3].startswith("A") else "A") + parts[3][1:]
+        for packet in (self.token, self.packet(fixture_token(self.now - 1)),
+                       self.packet(fixture_token(self.now + 300)), ".".join(parts)):
+            with self.subTest(length=len(packet)), self.assertRaises(update.BybitUpdateError):
+                await update.replace_bybit_session(packet)
+        self.fetch.assert_not_awaited()
+        self.assertEqual(self.path.read_bytes(), self.previous)
+
+    def test_attachment_embeds_public_key_and_menu_is_admin_only(self):
+        form = update.make_update_form()
+        self.assertIn(self.key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo,
+        ), form)
+        self.assertNotIn(b"PRIVATE KEY", form)
+        self.assertNotIn(b"{{BYBIT_PUBLIC_KEY}}", form)
+        for is_admin in (False, True):
+            buttons = get_settings_exchange_keyboard(is_admin=is_admin).inline_keyboard
+            callbacks = {button.callback_data for row in buttons for button in row}
+            self.assertEqual("bybit_session_update" in callbacks, is_admin)
+
+    async def test_private_admin_callback_and_message_use_the_registered_handlers(self):
+        dispatcher = Dispatcher()
+        dispatcher.include_routers(user.router, admin.router)
+        self.addCleanup(setattr, user.router, "_parent_router", None)
+        self.addCleanup(setattr, admin.router, "_parent_router", None)
+        bot = Bot("123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi")
+        self.addAsyncCleanup(bot.session.close)
+        self.fetch.return_value = [object()]
+        admin_id = update.config.admin_id
+        sender = {"id": admin_id, "is_bot": False, "first_name": "Test"}
+        message = {"message_id": 10, "date": self.now, "chat": {"id": admin_id, "type": "private"}}
+        callback = {"id": "test", "chat_instance": "test", "from": sender,
+                    "data": "bybit_session_update", "message": message}
+        with patch.object(CallbackQuery, "answer", new_callable=AsyncMock) as answer_callback, \
+                patch.object(Message, "answer_document", new_callable=AsyncMock) as document, \
+                patch.object(Message, "answer", new_callable=AsyncMock) as answer:
+            denied = {**callback, "from": {**sender, "id": admin_id + 1}}
+            await dispatcher.feed_update(bot, Update.model_validate({"update_id": 1, "callback_query": denied}))
+            answer_callback.assert_awaited_once_with("Нет доступа.", show_alert=True)
+            document.assert_not_awaited()
+
+            await dispatcher.feed_update(bot, Update.model_validate({"update_id": 2, "callback_query": callback}))
+            document.assert_awaited_once()
+            self.assertEqual(document.await_args.args[0].filename, "bybit-session-update.html")
+            submitted = {**message, "message_id": 11, "from": sender, "text": self.packet(self.token)}
+            await dispatcher.feed_update(bot, Update.model_validate({"update_id": 3, "message": submitted}))
+            self.assertIn("Сессия Bybit обновлена", answer.await_args.args[0])
+        self.assertEqual(load_session(self.path)[0], f"secure-token={self.token}")

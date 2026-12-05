@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>Обновить Bybit · crypto-excurs</title>
+  <style>
+    :root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }
+    main { max-width: 35rem; margin: 4rem auto; padding: 0 1rem; }
+    h1 { font-size: 1.65rem; line-height: 1.2; }
+    label { display: block; font-weight: 600; }
+    input, textarea, button { font: inherit; margin: .4rem 0 1rem; padding: .6rem; }
+    input, textarea { box-sizing: border-box; width: 100%; }
+    textarea { min-height: 6rem; overflow-wrap: anywhere; }
+    button { cursor: pointer; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Обновить сессию Bybit</h1>
+  <p>Вставьте значение <code>secure-token</code> из Cookie-Editor. Этот файл шифрует его на устройстве.</p>
+  <label for="token">Значение токена</label>
+  <input id="token" type="password" autocomplete="off" spellcheck="false" maxlength="2070">
+  <button id="encrypt" type="button">Подготовить пакет</button>
+  <section id="result" hidden>
+    <label for="packet">Зашифрованный пакет для бота</label>
+    <textarea id="packet" readonly spellcheck="false"></textarea>
+    <button id="copy" type="button">Копировать пакет</button>
+  </section>
+  <p id="status" role="status" aria-live="polite"></p>
+</main>
+<script>
+  const publicKeyPem = `{{BYBIT_PUBLIC_KEY}}`;
+  const header = '{"alg":"RSA-OAEP-256","enc":"A256GCM","typ":"crypto-excurs-bybit+jwe"}';
+  const encode = new TextEncoder();
+  const tokenInput = document.getElementById('token');
+  const encryptButton = document.getElementById('encrypt');
+  const packet = document.getElementById('packet');
+  const result = document.getElementById('result');
+  const status = document.getElementById('status');
+
+  function base64url(bytes) {
+    return btoa(String.fromCharCode(...new Uint8Array(bytes)))
+      .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function decodePem(pem) {
+    const body = pem.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\s/g, '');
+    return Uint8Array.from(atob(body), character => character.charCodeAt(0));
+  }
+
+  // JWE compact serialization with RSA-OAEP-256 and A256GCM.
+  async function encryptToken(value) {
+    if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(value) || value.length > 2048) {
+      throw new TypeError('Expected a Bybit session token');
+    }
+    const protectedHeader = base64url(encode.encode(header));
+    const rsaKey = await crypto.subtle.importKey('spki', decodePem(publicKeyPem),
+      {name: 'RSA-OAEP', hash: 'SHA-256'}, false, ['encrypt']);
+    const contentKey = crypto.getRandomValues(new Uint8Array(32));
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const aesKey = await crypto.subtle.importKey('raw', contentKey, 'AES-GCM', false, ['encrypt']);
+    const wrapped = await crypto.subtle.encrypt({name: 'RSA-OAEP'}, rsaKey, contentKey);
+    contentKey.fill(0);
+    const encrypted = new Uint8Array(await crypto.subtle.encrypt(
+      {name: 'AES-GCM', iv: nonce, additionalData: encode.encode(protectedHeader), tagLength: 128},
+      aesKey, encode.encode(value)));
+    return [protectedHeader, base64url(wrapped), base64url(nonce),
+      base64url(encrypted.slice(0, -16)), base64url(encrypted.slice(-16))].join('.');
+  }
+
+  encryptButton.addEventListener('click', async () => {
+    encryptButton.disabled = true;
+    packet.value = '';
+    result.hidden = true;
+    status.textContent = '';
+    try {
+      const value = tokenInput.value.trim().replace(/^secure-token=/, '');
+      packet.value = await encryptToken(value);
+      tokenInput.value = '';
+      result.hidden = false;
+      status.textContent = 'Скопируйте пакет и отправьте его боту в разделе «Обновить Bybit».';
+    } catch (error) {
+      status.textContent = error instanceof TypeError
+        ? 'Вставьте только значение secure-token целиком.'
+        : 'Не удалось подготовить пакет. Откройте свежий файл обновления из бота.';
+    } finally {
+      encryptButton.disabled = false;
+    }
+  });
+
+  document.getElementById('copy').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(packet.value);
+      status.textContent = 'Пакет скопирован.';
+    } catch {
+      packet.focus();
+      packet.select();
+      status.textContent = 'Пакет выделен. Нажмите Ctrl+C, чтобы скопировать.';
+    }
+  });
+</script>
+</body>
+</html>

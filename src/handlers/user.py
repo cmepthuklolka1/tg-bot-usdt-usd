@@ -185,7 +185,8 @@ async def cmd_settings(message: Message, state: FSMContext):
 
     await state.clear()
     text = _format_settings_text(message.from_user.id)
-    await message.answer(text, reply_markup=get_settings_exchange_keyboard(), parse_mode="HTML")
+    keyboard = get_settings_exchange_keyboard(is_admin=message.from_user.id == config.admin_id)
+    await message.answer(text, reply_markup=keyboard, parse_mode="HTML")
 
 
 # ─── Rates Handlers ──────────────────────────────────────────
@@ -267,7 +268,8 @@ async def cb_settings_menu(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.answer()
     text = _format_settings_text(callback.from_user.id)
-    await _edit_or_send(callback, text, get_settings_exchange_keyboard())
+    keyboard = get_settings_exchange_keyboard(is_admin=callback.from_user.id == config.admin_id)
+    await _edit_or_send(callback, text, keyboard)
 
 
 @router.callback_query(F.data.in_({"settings_bestchange_1", "settings_bestchange_2", "settings_bybit_1", "settings_bybit_2"}))

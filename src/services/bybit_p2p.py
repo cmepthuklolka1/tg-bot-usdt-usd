@@ -55,10 +55,10 @@ PAYLOAD = {
 
 
 @DEFAULT_RETRY
-async def fetch_bybit_offers() -> list[P2PItem]:
+async def fetch_bybit_offers(*, candidate: tuple[str, str] | None = None) -> list[P2PItem]:
     """Fetch USDT/RUB listings with the operator's current Bybit session."""
     try:
-        cookie, user_agent = load_session(config.bybit_session_path)
+        cookie, user_agent = candidate if candidate is not None else load_session(config.bybit_session_path)
     except (OSError, ValueError, AttributeError):
         logger.warning("source=bybit error_kind=session_config_error")
         raise ValueError("Bybit session is missing or invalid") from None

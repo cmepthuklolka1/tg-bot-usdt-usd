@@ -24,6 +24,7 @@ if [ "$SOURCE_DIR" != "$INSTALL_DIR" ]; then
         --exclude='__pycache__/' \
         --exclude='config/antarctic_tokens.json' \
         --exclude='config/bybit_session.json' \
+        --exclude='config/bybit_update_key.pem' \
         --exclude='config/whitelist.json' \
         --exclude='config/banned_sellers.json' \
         --exclude='config/pinned_messages.json' \
@@ -68,6 +69,9 @@ if [ -f "$INSTALL_DIR/config/antarctic_tokens.json" ]; then
 fi
 if [ -f "$INSTALL_DIR/config/bybit_session.json" ]; then
     chmod 600 "$INSTALL_DIR/config/bybit_session.json"
+fi
+if [ -f "$INSTALL_DIR/config/bybit_update_key.pem" ]; then
+    chmod 600 "$INSTALL_DIR/config/bybit_update_key.pem"
 fi
 
 # 5. Файл systemd-службы

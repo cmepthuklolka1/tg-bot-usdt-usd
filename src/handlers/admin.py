@@ -1,11 +1,16 @@
 import logging
+from datetime import timedelta, timezone
 from html import escape
 from aiogram import Router, F, Bot
-from aiogram.types import Message, CallbackQuery
+from aiogram.types import BufferedInputFile, CallbackQuery, Message
 from aiogram.filters import Command
 
 from ..config import config
-from ..keyboards.menus import get_admin_menu_keyboard, get_main_menu_keyboard
+from ..keyboards.menus import (
+    get_admin_menu_keyboard, get_main_menu_keyboard,
+    get_settings_exchange_keyboard, get_settings_input_keyboard,
+)
+from ..services.bybit_session_update import BybitUpdateError, make_update_form, replace_bybit_session
 from ..utils.storage import WhitelistStorage, BannedSellersStorage
 
 from aiogram.fsm.context import FSMContext
@@ -32,6 +37,7 @@ class AdminStates(StatesGroup):
     waiting_for_remove_user = State()
     waiting_for_ban_seller = State()
     waiting_for_unban_seller = State()
+    waiting_for_bybit_session = State()
 
 @router.message(Command("cancel"))
 @router.message(F.text.casefold() == "отмена")
@@ -41,6 +47,44 @@ async def cancel_handler(message: Message, state: FSMContext) -> None:
         return
     await state.clear()
     await message.answer("Действие отменено.", reply_markup=get_main_menu_keyboard(is_admin=True))
+
+
+@router.callback_query(F.data == "bybit_session_update")
+async def cb_bybit_session_update(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    try:
+        form = make_update_form()
+    except BybitUpdateError as error:
+        await callback.message.answer(str(error))
+        return
+    await callback.message.answer_document(
+        BufferedInputFile(form, filename="bybit-session-update.html"),
+        caption=("Откройте файл в браузере на компьютере, вставьте secure-token из Cookie-Editor "
+                 "и скопируйте зашифрованный пакет. Пришлите сюда только пакет из файла."),
+        reply_markup=get_settings_input_keyboard(),
+    )
+    await state.set_state(AdminStates.waiting_for_bybit_session)
+
+
+@router.message(AdminStates.waiting_for_bybit_session, F.text)
+async def process_bybit_session_update(message: Message, state: FSMContext):
+    try:
+        count, expiry = await replace_bybit_session(message.text.strip())
+    except BybitUpdateError as error:
+        await message.answer(str(error), reply_markup=get_settings_input_keyboard())
+        return
+    except OSError as error:
+        logger.warning("source=bybit_session event=update_storage_error error_kind=%s", type(error).__name__)
+        await message.answer("Не удалось записать сессию на сервере. Повторите попытку.",
+                             reply_markup=get_settings_input_keyboard())
+        return
+
+    await state.clear()
+    deadline = expiry.astimezone(timezone(timedelta(hours=3))).strftime("%d.%m.%Y в %H:%M МСК")
+    await message.answer(
+        f"✅ Сессия Bybit обновлена. Получено объявлений USDT/RUB: {count}.\nСрок действия — до {deadline}.",
+        reply_markup=get_settings_exchange_keyboard(is_admin=True),
+    )
 
 @router.callback_query(F.data == "admin_menu")
 async def cb_admin_menu(callback: CallbackQuery, state: FSMContext):

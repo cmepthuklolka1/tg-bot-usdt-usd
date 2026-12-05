@@ -88,7 +88,8 @@ def prepare(base, ref):
 def activate(base, release, version, service, *, unit_root=None, timeout=90):
     if not (release / ".prepared").is_file():
         raise RuntimeError("Release has not passed preparation")
-    for secret in (base / ".env", base / "config/antarctic_tokens.json", base / "config/bybit_session.json"):
+    for secret in (base / ".env", base / "config/antarctic_tokens.json", base / "config/bybit_session.json",
+                   base / "config/bybit_update_key.pem"):
         if secret.exists():
             os.chmod(secret, 0o600)
     directory = (unit_root or Path("/etc/systemd/system")) / (service + ".service.d")
