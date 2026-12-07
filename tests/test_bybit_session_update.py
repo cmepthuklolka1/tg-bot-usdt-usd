@@ -107,13 +107,7 @@ class BybitSessionUpdateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(expiry.timestamp(), self.now + 3600)
                 self.assertEqual(load_session(self.path)[0], f"secure-token={self.token}")
 
-    def test_attachment_embeds_public_key_and_menu_is_admin_only(self):
-        form = update.make_update_form()
-        self.assertIn(self.key.public_key().public_bytes(
-            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo,
-        ), form)
-        self.assertNotIn(b"PRIVATE KEY", form)
-        self.assertNotIn(b"{{BYBIT_PUBLIC_KEY}}", form)
+    def test_update_menu_is_admin_only(self):
         for is_admin in (False, True):
             buttons = get_settings_exchange_keyboard(is_admin=is_admin).inline_keyboard
             callbacks = {button.callback_data for row in buttons for button in row}
@@ -162,6 +156,8 @@ class BybitSessionUpdateTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f"{old_token[:8]}…{old_token[-8:]}", prompt)
             self.assertNotIn(old_token, prompt)
             keyboard = answer.await_args.kwargs["reply_markup"]
+            self.assertEqual([[button.callback_data for button in row] for row in keyboard.inline_keyboard],
+                             [["settings_menu"]])
 
             async def verify(*, candidate):
                 delete.assert_awaited_once()
@@ -176,11 +172,10 @@ class BybitSessionUpdateTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f"Новый токен действует до {expiry:%d.%m.%Y в %H:%M:%S} МСК", response)
             self.assertNotIn(self.token, response)
 
-            form_button = keyboard.inline_keyboard[0][0]
-            encrypted = {**callback, "data": form_button.callback_data}
-            await dispatcher.feed_update(bot, Update.model_validate({"update_id": 4, "callback_query": encrypted}))
-            document.assert_awaited_once()
-            self.assertEqual(document.await_args.args[0].filename, "bybit-session-update.html")
+            stale_button = {**callback, "data": "bybit_session_form"}
+            await dispatcher.feed_update(bot, Update.model_validate({"update_id": 4, "callback_query": stale_button}))
+            self.assertIn("Пришлите сюда значение secure-token", answer.await_args.args[0])
+            document.assert_not_awaited()
         self.assertEqual(load_session(self.path)[0], f"secure-token={self.token}")
 
     async def test_delete_failure_reports_manual_cleanup_and_still_checks_bybit(self):

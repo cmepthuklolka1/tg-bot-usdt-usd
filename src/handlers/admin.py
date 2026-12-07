@@ -3,15 +3,15 @@ from datetime import timedelta, timezone
 from html import escape
 from aiogram import Router, F, Bot
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import BufferedInputFile, CallbackQuery, Message
+from aiogram.types import CallbackQuery, Message
 from aiogram.filters import Command
 
 from ..config import config
 from ..keyboards.menus import (
-    get_admin_menu_keyboard, get_bybit_session_input_keyboard, get_main_menu_keyboard,
+    get_admin_menu_keyboard, get_main_menu_keyboard,
     get_settings_exchange_keyboard, get_settings_input_keyboard,
 )
-from ..services.bybit_session_update import BybitUpdateError, make_update_form, masked_current_token, replace_bybit_session
+from ..services.bybit_session_update import BybitUpdateError, masked_current_token, replace_bybit_session
 from ..utils.storage import WhitelistStorage, BannedSellersStorage
 
 from aiogram.fsm.context import FSMContext
@@ -50,7 +50,8 @@ async def cancel_handler(message: Message, state: FSMContext) -> None:
     await message.answer("Действие отменено.", reply_markup=get_main_menu_keyboard(is_admin=True))
 
 
-@router.callback_query(F.data == "bybit_session_update")
+# Older Telegram messages can still have the former file button.
+@router.callback_query(F.data.in_({"bybit_session_update", "bybit_session_form"}))
 async def cb_bybit_session_update(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
     await state.set_state(AdminStates.waiting_for_bybit_session)
@@ -58,27 +59,9 @@ async def cb_bybit_session_update(callback: CallbackQuery, state: FSMContext):
     current = f"Текущий токен — {token_preview}" if token_preview else "Текущий токен недоступен для сверки."
     await callback.message.answer(
         f"{current}\n\nПришлите сюда значение secure-token из поля Value в Cookie-Editor. "
-        "Бот сразу удалит сообщение из чата и проверит токен на Bybit. "
-        "Для шифрования перед отправкой воспользуйтесь кнопкой ниже.",
-        reply_markup=get_bybit_session_input_keyboard(),
-    )
-
-
-@router.callback_query(F.data == "bybit_session_form")
-async def cb_bybit_session_form(callback: CallbackQuery, state: FSMContext):
-    await callback.answer()
-    try:
-        form = make_update_form()
-    except BybitUpdateError as error:
-        await callback.message.answer(str(error))
-        return
-    await callback.message.answer_document(
-        BufferedInputFile(form, filename="bybit-session-update.html"),
-        caption=("Откройте файл в браузере на компьютере, вставьте secure-token из Cookie-Editor "
-                 "и скопируйте зашифрованный пакет. Пришлите сюда только пакет из файла."),
+        "Бот сразу удалит сообщение из чата и проверит токен на Bybit.",
         reply_markup=get_settings_input_keyboard(),
     )
-    await state.set_state(AdminStates.waiting_for_bybit_session)
 
 
 @router.message(AdminStates.waiting_for_bybit_session, F.text)
@@ -90,7 +73,7 @@ async def process_bybit_session_update(message: Message, state: FSMContext):
         deleted = False
     notice = "" if deleted else "\n\nTelegram не подтвердил удаление исходного сообщения. Удалите его из чата вручную."
 
-    keyboard = get_bybit_session_input_keyboard()
+    keyboard = get_settings_input_keyboard()
     try:
         count, expiry = await replace_bybit_session(message.text)
     except BybitUpdateError as error:

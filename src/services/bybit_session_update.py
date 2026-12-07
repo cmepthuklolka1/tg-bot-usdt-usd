@@ -7,7 +7,6 @@ import logging
 import re
 import time
 from datetime import datetime, timezone
-from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
@@ -20,7 +19,6 @@ from ..utils.storage import _write_json_atomic
 from .bybit_p2p import fetch_bybit_offers
 
 logger = logging.getLogger(__name__)
-FORM_PATH = Path(__file__).with_name("bybit_session_update.html")
 HEADER = {"alg": "RSA-OAEP-256", "enc": "A256GCM", "typ": "crypto-excurs-bybit+jwe"}
 PART = re.compile(r"[A-Za-z0-9_-]+")
 TOKEN = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
@@ -53,24 +51,10 @@ def load_update_key():
     return key
 
 
-def make_update_form():
-    public_key = load_update_key().public_key().public_bytes(
-        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo,
-    )
-    marker = b"{{BYBIT_PUBLIC_KEY}}"
-    try:
-        form = FORM_PATH.read_bytes()
-    except OSError:
-        raise BybitUpdateError("Файл обновления Bybit сейчас недоступен.") from None
-    if form.count(marker) != 1:
-        raise BybitUpdateError("Файл обновления Bybit сейчас недоступен.")
-    return form.replace(marker, public_key, 1)
-
-
 def decrypt_update(packet, key):
     parts = packet.split(".")
     if len(packet) > 3900 or len(parts) != 5 or not all(PART.fullmatch(part) for part in parts):
-        raise BybitUpdateError("Пришлите зашифрованный пакет из файла обновления Bybit.")
+        raise BybitUpdateError("Пришлите значение secure-token из поля Value в Cookie-Editor.")
     try:
         header, wrapped, nonce, ciphertext, tag = (
             base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)) for part in parts
@@ -86,7 +70,7 @@ def decrypt_update(packet, key):
         if not TOKEN.fullmatch(token):
             raise ValueError("Invalid session format")
     except (ValueError, InvalidTag):
-        raise BybitUpdateError("Пакет не прочитан. Откройте свежий файл обновления из настроек и зашифруйте токен заново.") from None
+        raise BybitUpdateError("Пакет не прочитан. Пришлите значение secure-token из поля Value в Cookie-Editor.") from None
     return f"secure-token={token}"
 
 
