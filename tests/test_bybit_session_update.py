@@ -22,7 +22,9 @@ os.environ.setdefault("ADMIN_ID", "1")
 from src.handlers import admin, user
 from src.keyboards.menus import get_settings_exchange_keyboard
 from src.services import bybit_session_update as update
+from src.services.publishing import ReportPublisher
 from src.utils.bybit_session import DEFAULT_USER_AGENT, load_session
+from src.utils.storage import PinnedMessageStorage
 
 
 def b64(data):
@@ -42,6 +44,7 @@ class BybitSessionUpdateTests(unittest.IsolatedAsyncioTestCase):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.path = directory / "bybit_session.json"
         self.enterContext(patch.object(update.config, "bybit_session_path", self.path))
+        self.enterContext(patch("src.services.publishing.publisher", ReportPublisher(PinnedMessageStorage(directory / "pins.json"))))
         (directory / "bybit_update_key.pem").write_bytes(self.key.private_bytes(
             serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
         ))
@@ -141,7 +144,8 @@ class BybitSessionUpdateTests(unittest.IsolatedAsyncioTestCase):
                     "data": "bybit_session_update", "message": message}
         with patch.object(CallbackQuery, "answer", new_callable=AsyncMock) as answer_callback, \
                 patch.object(Message, "answer_document", new_callable=AsyncMock) as document, \
-                patch.object(Message, "answer", new_callable=AsyncMock) as answer, \
+                patch.object(Bot, "edit_message_text", new_callable=AsyncMock) as edit, \
+                patch.object(Bot, "send_message", new_callable=AsyncMock) as send, \
                 patch.object(Message, "delete", new_callable=AsyncMock, return_value=True) as delete:
             denied = {**callback, "from": {**sender, "id": admin_id + 1}}
             await dispatcher.feed_update(bot, Update.model_validate({"update_id": 1, "callback_query": denied}))
@@ -150,12 +154,12 @@ class BybitSessionUpdateTests(unittest.IsolatedAsyncioTestCase):
 
             await dispatcher.feed_update(bot, Update.model_validate({"update_id": 2, "callback_query": callback}))
             document.assert_not_awaited()
-            prompt = answer.await_args.args[0]
+            prompt = edit.await_args.kwargs["text"]
             old_token = fixture_token(self.now + 600)
             self.assertIn("Пришлите сюда значение secure-token", prompt)
             self.assertIn(f"{old_token[:8]}…{old_token[-8:]}", prompt)
             self.assertNotIn(old_token, prompt)
-            keyboard = answer.await_args.kwargs["reply_markup"]
+            keyboard = edit.await_args.kwargs["reply_markup"]
             self.assertEqual([[button.callback_data for button in row] for row in keyboard.inline_keyboard],
                              [["settings_menu"]])
 
@@ -167,15 +171,17 @@ class BybitSessionUpdateTests(unittest.IsolatedAsyncioTestCase):
             self.fetch.side_effect = verify
             submitted = {**message, "message_id": 11, "from": sender, "text": self.token}
             await dispatcher.feed_update(bot, Update.model_validate({"update_id": 3, "message": submitted}))
-            response = answer.await_args.args[0]
+            response = edit.await_args.kwargs["text"]
             expiry = datetime.fromtimestamp(self.now + 3600, timezone(timedelta(hours=3)))
             self.assertIn(f"Новый токен действует до {expiry:%d.%m.%Y в %H:%M:%S} МСК", response)
             self.assertNotIn(self.token, response)
 
             stale_button = {**callback, "data": "bybit_session_form"}
             await dispatcher.feed_update(bot, Update.model_validate({"update_id": 4, "callback_query": stale_button}))
-            self.assertIn("Пришлите сюда значение secure-token", answer.await_args.args[0])
+            self.assertIn("Пришлите сюда значение secure-token", edit.await_args.kwargs["text"])
             document.assert_not_awaited()
+            send.assert_not_awaited()
+            self.assertEqual([call.kwargs["message_id"] for call in edit.await_args_list], [10, 10, 10])
         self.assertEqual(load_session(self.path)[0], f"secure-token={self.token}")
 
     async def test_delete_failure_reports_manual_cleanup_and_still_checks_bybit(self):
@@ -185,8 +191,9 @@ class BybitSessionUpdateTests(unittest.IsolatedAsyncioTestCase):
         )
         self.fetch.return_value = [object()]
         state = AsyncMock()
-        await admin.process_bybit_session_update(message, state)
-        response = message.answer.await_args.args[0]
+        with patch.object(admin, "show_screen", new_callable=AsyncMock) as show:
+            await admin.process_bybit_session_update(message, state)
+        response = show.await_args.args[2]
         self.assertIn("Сессия Bybit обновлена", response)
         self.assertIn("Удалите его из чата вручную", response)
         self.assertNotIn(self.token, response)

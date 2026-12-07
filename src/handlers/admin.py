@@ -18,6 +18,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 
 from .access import AccessMiddleware
+from .screens import show_callback_screen, show_screen
 
 router = Router()
 router.message.outer_middleware(AccessMiddleware(admin_only=True))
@@ -40,32 +41,43 @@ class AdminStates(StatesGroup):
     waiting_for_unban_seller = State()
     waiting_for_bybit_session = State()
 
+
+async def _show_admin_prompt(message: Message, state: FSMContext, text: str, next_state: State):
+    if await show_screen(message.bot, message.chat.id, text, get_admin_menu_keyboard()):
+        await state.set_state(next_state)
+
+
 @router.message(Command("cancel"))
 @router.message(F.text.casefold() == "отмена")
 async def cancel_handler(message: Message, state: FSMContext) -> None:
     current_state = await state.get_state()
     if current_state is None:
         return
-    await state.clear()
-    await message.answer("Действие отменено.", reply_markup=get_main_menu_keyboard(is_admin=True))
+    if await show_screen(message.bot, message.chat.id, "Действие отменено.", get_main_menu_keyboard(is_admin=True)):
+        await state.clear()
 
 
 # Older Telegram messages can still have the former file button.
 @router.callback_query(F.data.in_({"bybit_session_update", "bybit_session_form"}))
 async def cb_bybit_session_update(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
-    await state.set_state(AdminStates.waiting_for_bybit_session)
     token_preview = masked_current_token()
     current = f"Текущий токен — {token_preview}" if token_preview else "Текущий токен недоступен для сверки."
-    await callback.message.answer(
+    if await show_callback_screen(
+        callback,
         f"{current}\n\nПришлите сюда значение secure-token из поля Value в Cookie-Editor. "
         "Бот сразу удалит сообщение из чата и проверит токен на Bybit.",
-        reply_markup=get_settings_input_keyboard(),
-    )
+        get_settings_input_keyboard(),
+    ):
+        await state.set_state(AdminStates.waiting_for_bybit_session)
 
 
-@router.message(AdminStates.waiting_for_bybit_session, F.text)
+@router.message(AdminStates.waiting_for_bybit_session, ~F.text.startswith("/"))
 async def process_bybit_session_update(message: Message, state: FSMContext):
+    if not message.text:
+        await show_screen(message.bot, message.chat.id, "Отправьте значение secure-token текстом.",
+                          get_settings_input_keyboard())
+        return
     try:
         deleted = await message.delete()
     except TelegramAPIError as error:
@@ -86,7 +98,7 @@ async def process_bybit_session_update(message: Message, state: FSMContext):
         deadline = expiry.astimezone(timezone(timedelta(hours=3))).strftime("%d.%m.%Y в %H:%M:%S МСК")
         response = f"✅ Сессия Bybit обновлена. Новый токен действует до {deadline}.\nПолучено объявлений USDT/RUB: {count}."
         keyboard = get_settings_exchange_keyboard(is_admin=True)
-    await message.answer(response + notice, reply_markup=keyboard)
+    await show_screen(message.bot, message.chat.id, response + notice, keyboard)
 
 @router.callback_query(F.data == "admin_menu")
 async def cb_admin_menu(callback: CallbackQuery, state: FSMContext):
@@ -94,7 +106,7 @@ async def cb_admin_menu(callback: CallbackQuery, state: FSMContext):
         await callback.answer("У вас нет прав администратора.", show_alert=True)
         return
 
-    await state.clear()
+    await callback.answer()
 
     text = (
         "<b>👮 Управление пользователями</b>\n\n"
@@ -108,7 +120,8 @@ async def cb_admin_menu(callback: CallbackQuery, state: FSMContext):
         "Разбанить продавца:\n"
         "<code>/unban_seller</code>"
     )
-    await callback.message.edit_text(text, reply_markup=get_admin_menu_keyboard(), parse_mode="HTML")
+    if await show_callback_screen(callback, text, get_admin_menu_keyboard()):
+        await state.clear()
 
 #
 # 1. Добавление пользователя
@@ -118,18 +131,19 @@ async def cmd_add_user(message: Message, state: FSMContext):
     if message.from_user.id != config.admin_id:
         return
 
-    await message.answer("Введите ID пользователя, которому нужно выдать доступ:")
-    await state.set_state(AdminStates.waiting_for_add_user)
+    await _show_admin_prompt(message, state, "Введите ID пользователя, которому нужно выдать доступ:",
+                             AdminStates.waiting_for_add_user)
 
-@router.message(AdminStates.waiting_for_add_user)
+@router.message(AdminStates.waiting_for_add_user, ~F.text.startswith("/"))
 async def process_add_user(message: Message, state: FSMContext, bot: Bot):
     if not (message.text or "").isdecimal():
-        await message.answer("❌ ID должен состоять только из цифр. Попробуйте ещё раз.")
+        await show_screen(bot, message.chat.id, "❌ ID должен состоять только из цифр. Попробуйте ещё раз.",
+                          get_admin_menu_keyboard())
         return
 
     target_id = int(message.text)
     if storage.add_user(target_id):
-        await message.answer(f"✅ Пользователь {target_id} успешно добавлен в белый список.")
+        result = f"✅ Пользователь {target_id} успешно добавлен в белый список."
 
         try:
             await bot.send_message(
@@ -138,21 +152,19 @@ async def process_add_user(message: Message, state: FSMContext, bot: Bot):
                 parse_mode="HTML",
                 reply_markup=get_main_menu_keyboard(is_admin=False)
             )
-            await message.answer("📨 Пользователь уведомлён об открытии доступа.")
-        except Exception as e:
-            logger.warning(f"Не удалось отправить приглашение пользователю {target_id}: {e}")
-            await message.answer(
-                "⚠️ Пользователь добавлен, но уведомить его не удалось.\n"
-                "Возможно, он ещё ни разу не запускал бота — пусть сделает <b>/start</b>.",
-                parse_mode="HTML"
-            )
+            result += "\n📨 Пользователь уведомлён об открытии доступа."
+        except TelegramAPIError as error:
+            logger.warning("source=telegram event=invite_failed error_kind=%s", type(error).__name__)
+            result += ("\n⚠️ Уведомить пользователя не удалось. "
+                       "Если он ещё не запускал бота, пусть отправит <b>/start</b>.")
 
         from ..utils.commands import set_bot_commands
         await set_bot_commands(bot)
     else:
-        await message.answer(f"ℹ️ Пользователь {target_id} уже есть в белом списке.")
+        result = f"ℹ️ Пользователь {target_id} уже есть в белом списке."
 
     await state.clear()
+    await show_screen(bot, message.chat.id, result, get_admin_menu_keyboard())
 
 #
 # 2. Удаление пользователя
@@ -164,37 +176,37 @@ async def cmd_remove_user(message: Message, state: FSMContext):
 
     users = storage._read_data().get("users", [])
     if not users:
-        await message.answer("Список пользователей пуст.")
+        if await show_screen(message.bot, message.chat.id, "Список пользователей пуст.", get_admin_menu_keyboard()):
+            await state.clear()
         return
 
     users_text = "\n".join([f"<code>{u}</code>" for u in users])
-    await message.answer(
+    await _show_admin_prompt(
+        message, state,
         f"<b>Текущие пользователи:</b>\n{users_text}\n\n"
         "Введите ID пользователя для удаления (тапните по ID выше для копирования):",
-        parse_mode="HTML"
+        AdminStates.waiting_for_remove_user,
     )
-    await state.set_state(AdminStates.waiting_for_remove_user)
 
-@router.message(AdminStates.waiting_for_remove_user)
+@router.message(AdminStates.waiting_for_remove_user, ~F.text.startswith("/"))
 async def process_remove_user(message: Message, state: FSMContext):
     if not (message.text or "").isdecimal():
-        await message.answer("❌ ID должен состоять только из цифр. Попробуйте ещё раз.")
+        await show_screen(message.bot, message.chat.id, "❌ ID должен состоять только из цифр. Попробуйте ещё раз.",
+                          get_admin_menu_keyboard())
         return
 
     target_id = int(message.text)
     if target_id == config.admin_id:
-        await message.answer("❌ Вы не можете удалить самого себя (Администратора) из белого списка.")
-        await state.clear()
-        return
-
-    if storage.remove_user(target_id):
-        await message.answer(f"✅ Пользователь {target_id} удален из белого списка.")
+        result = "❌ Вы не можете удалить себя из белого списка."
+    elif storage.remove_user(target_id):
+        result = f"✅ Пользователь {target_id} удалён из белого списка."
         from ..utils.commands import set_bot_commands
         await set_bot_commands(message.bot)
     else:
-        await message.answer(f"ℹ️ Пользователя {target_id} нет в белом списке.")
+        result = f"ℹ️ Пользователя {target_id} нет в белом списке."
 
     await state.clear()
+    await show_screen(message.bot, message.chat.id, result, get_admin_menu_keyboard())
 
 
 #
@@ -205,19 +217,23 @@ async def cmd_ban_seller(message: Message, state: FSMContext):
     if message.from_user.id != config.admin_id:
         return
 
-    await message.answer("Введите имя продавца Bybit для добавления в чёрный список:")
-    await state.set_state(AdminStates.waiting_for_ban_seller)
+    await _show_admin_prompt(message, state, "Введите имя продавца Bybit для добавления в чёрный список:",
+                             AdminStates.waiting_for_ban_seller)
 
-@router.message(AdminStates.waiting_for_ban_seller)
+@router.message(AdminStates.waiting_for_ban_seller, ~F.text.startswith("/"))
 async def process_ban_seller(message: Message, state: FSMContext):
     seller_name = (message.text or "").strip()
+    if not seller_name:
+        await show_screen(message.bot, message.chat.id, "Введите имя продавца текстом.", get_admin_menu_keyboard())
+        return
     seller_display = escape(seller_name)
     if banned_storage.ban_seller(seller_name):
-        await message.answer(f"✅ Продавец <b>{seller_display}</b> добавлен в чёрный список.", parse_mode="HTML")
+        result = f"✅ Продавец <b>{seller_display}</b> добавлен в чёрный список."
     else:
-        await message.answer(f"ℹ️ Продавец <b>{seller_display}</b> уже есть в чёрном списке.", parse_mode="HTML")
+        result = f"ℹ️ Продавец <b>{seller_display}</b> уже есть в чёрном списке."
 
     await state.clear()
+    await show_screen(message.bot, message.chat.id, result, get_admin_menu_keyboard())
 
 
 #
@@ -230,24 +246,29 @@ async def cmd_unban_seller(message: Message, state: FSMContext):
 
     banned = banned_storage.get_banned()
     if not banned:
-        await message.answer("Чёрный список продавцов пуст.")
+        if await show_screen(message.bot, message.chat.id, "Чёрный список продавцов пуст.", get_admin_menu_keyboard()):
+            await state.clear()
         return
 
     banned_text = "\n".join([f"<code>{escape(s)}</code>" for s in banned])
-    await message.answer(
+    await _show_admin_prompt(
+        message, state,
         f"<b>Забаненные продавцы:</b>\n{banned_text}\n\n"
         "Введите имя продавца для удаления из ЧС (тапните по имени для копирования):",
-        parse_mode="HTML"
+        AdminStates.waiting_for_unban_seller,
     )
-    await state.set_state(AdminStates.waiting_for_unban_seller)
 
-@router.message(AdminStates.waiting_for_unban_seller)
+@router.message(AdminStates.waiting_for_unban_seller, ~F.text.startswith("/"))
 async def process_unban_seller(message: Message, state: FSMContext):
     seller_name = (message.text or "").strip()
+    if not seller_name:
+        await show_screen(message.bot, message.chat.id, "Введите имя продавца текстом.", get_admin_menu_keyboard())
+        return
     seller_display = escape(seller_name)
     if banned_storage.unban_seller(seller_name):
-        await message.answer(f"✅ Продавец <b>{seller_display}</b> удалён из чёрного списка.", parse_mode="HTML")
+        result = f"✅ Продавец <b>{seller_display}</b> удалён из чёрного списка."
     else:
-        await message.answer(f"ℹ️ Продавца <b>{seller_display}</b> нет в чёрном списке.", parse_mode="HTML")
+        result = f"ℹ️ Продавца <b>{seller_display}</b> нет в чёрном списке."
 
     await state.clear()
+    await show_screen(message.bot, message.chat.id, result, get_admin_menu_keyboard())

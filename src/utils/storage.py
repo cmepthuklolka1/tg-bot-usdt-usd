@@ -258,6 +258,25 @@ class PinnedMessageStorage:
     def get_all(self) -> dict:
         return self._read_data().get("pinned", {})
 
+    def get_menu(self, chat_id: int) -> int | None:
+        menus = self._read_data().get("menus")
+        message_id = menus.get(str(chat_id)) if isinstance(menus, dict) else None
+        return message_id if type(message_id) is int and message_id > 0 else None
+
+    @_transaction
+    def set_menu(self, chat_id: int, message_id: int):
+        data = self._read_data()
+        menus = data.get("menus")
+        if not isinstance(menus, dict):
+            menus = data["menus"] = {}
+        key = str(chat_id)
+        if menus.get(key) != message_id:
+            menus[key] = message_id
+            try:
+                self._write_data(data)
+            except OSError as error:
+                logger.warning("store=%s event=menu_write_failed error_kind=%s", Path(self.path).name, type(error).__name__)
+
     @_transaction
     def set_pinned(self, user_id: int, message_id: int):
         data = self._read_data()
