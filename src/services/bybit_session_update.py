@@ -1,4 +1,4 @@
-"""Validate an encrypted Bybit session before replacing the bot's active one."""
+"""Validate a submitted Bybit session before replacing the bot's active one."""
 
 import asyncio
 import base64
@@ -79,8 +79,15 @@ def decrypt_update(packet, key):
     return f"secure-token={token}"
 
 
-async def replace_bybit_session(packet):
-    cookie = decrypt_update(packet, load_update_key())
+async def replace_bybit_session(value):
+    value = value.strip()
+    token = value.removeprefix("secure-token=")
+    if TOKEN.fullmatch(token):
+        cookie = f"secure-token={token}"
+    elif value.count(".") == 4:
+        cookie = decrypt_update(value, load_update_key())
+    else:
+        raise BybitUpdateError("Скопируйте целиком значение secure-token из поля Value в Cookie-Editor.")
     expires = session_expires_at(cookie)
     try:
         expiry_date = datetime.fromtimestamp(expires, timezone.utc) if expires is not None else None

@@ -8,6 +8,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from aiogram import Bot, Dispatcher
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import DeleteMessage
 from aiogram.types import CallbackQuery, Message, Update
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -83,15 +85,26 @@ class BybitSessionUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("sensitive response content", " ".join(records.output))
         self.assertEqual(self.path.read_bytes(), self.previous)
 
-    async def test_rejects_plaintext_expired_older_and_tampered_packets(self):
+    async def test_rejects_malformed_expired_older_and_tampered_input(self):
         parts = self.packet(self.token).split(".")
         parts[3] = ("B" if parts[3].startswith("A") else "A") + parts[3][1:]
-        for packet in (self.token, self.packet(fixture_token(self.now - 1)),
+        for packet in ("invalid token", fixture_token(self.now - 1),
                        self.packet(fixture_token(self.now + 300)), ".".join(parts)):
             with self.subTest(length=len(packet)), self.assertRaises(update.BybitUpdateError):
                 await update.replace_bybit_session(packet)
         self.fetch.assert_not_awaited()
         self.assertEqual(self.path.read_bytes(), self.previous)
+
+    async def test_raw_token_and_cookie_pair_do_not_require_encryption_key(self):
+        self.path.with_name("bybit_update_key.pem").unlink()
+        self.fetch.return_value = [object()]
+        for value in (self.token, f" secure-token={self.token}\n"):
+            with self.subTest(prefixed="=" in value):
+                self.path.write_bytes(self.previous)
+                count, expiry = await update.replace_bybit_session(value)
+                self.assertEqual(count, 1)
+                self.assertEqual(expiry.timestamp(), self.now + 3600)
+                self.assertEqual(load_session(self.path)[0], f"secure-token={self.token}")
 
     def test_attachment_embeds_public_key_and_menu_is_admin_only(self):
         form = update.make_update_form()
@@ -120,16 +133,47 @@ class BybitSessionUpdateTests(unittest.IsolatedAsyncioTestCase):
                     "data": "bybit_session_update", "message": message}
         with patch.object(CallbackQuery, "answer", new_callable=AsyncMock) as answer_callback, \
                 patch.object(Message, "answer_document", new_callable=AsyncMock) as document, \
-                patch.object(Message, "answer", new_callable=AsyncMock) as answer:
+                patch.object(Message, "answer", new_callable=AsyncMock) as answer, \
+                patch.object(Message, "delete", new_callable=AsyncMock, return_value=True) as delete:
             denied = {**callback, "from": {**sender, "id": admin_id + 1}}
             await dispatcher.feed_update(bot, Update.model_validate({"update_id": 1, "callback_query": denied}))
             answer_callback.assert_awaited_once_with("Нет доступа.", show_alert=True)
             document.assert_not_awaited()
 
             await dispatcher.feed_update(bot, Update.model_validate({"update_id": 2, "callback_query": callback}))
-            document.assert_awaited_once()
-            self.assertEqual(document.await_args.args[0].filename, "bybit-session-update.html")
-            submitted = {**message, "message_id": 11, "from": sender, "text": self.packet(self.token)}
+            document.assert_not_awaited()
+            self.assertIn("Пришлите сюда значение secure-token", answer.await_args.args[0])
+            keyboard = answer.await_args.kwargs["reply_markup"]
+
+            async def verify(*, candidate):
+                delete.assert_awaited_once()
+                self.assertEqual(candidate[0], f"secure-token={self.token}")
+                return [object()]
+
+            self.fetch.side_effect = verify
+            submitted = {**message, "message_id": 11, "from": sender, "text": self.token}
             await dispatcher.feed_update(bot, Update.model_validate({"update_id": 3, "message": submitted}))
             self.assertIn("Сессия Bybit обновлена", answer.await_args.args[0])
+            self.assertNotIn(self.token, answer.await_args.args[0])
+
+            form_button = keyboard.inline_keyboard[0][0]
+            encrypted = {**callback, "data": form_button.callback_data}
+            await dispatcher.feed_update(bot, Update.model_validate({"update_id": 4, "callback_query": encrypted}))
+            document.assert_awaited_once()
+            self.assertEqual(document.await_args.args[0].filename, "bybit-session-update.html")
         self.assertEqual(load_session(self.path)[0], f"secure-token={self.token}")
+
+    async def test_delete_failure_reports_manual_cleanup_and_still_checks_bybit(self):
+        message = AsyncMock(text=self.token)
+        message.delete.side_effect = TelegramBadRequest(
+            method=DeleteMessage(chat_id=1, message_id=1), message="delete failed",
+        )
+        self.fetch.return_value = [object()]
+        state = AsyncMock()
+        await admin.process_bybit_session_update(message, state)
+        response = message.answer.await_args.args[0]
+        self.assertIn("Сессия Bybit обновлена", response)
+        self.assertIn("Удалите его из чата вручную", response)
+        self.assertNotIn(self.token, response)
+        self.fetch.assert_awaited_once()
+        state.clear.assert_awaited_once()

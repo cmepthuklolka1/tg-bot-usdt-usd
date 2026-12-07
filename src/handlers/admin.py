@@ -2,12 +2,13 @@ import logging
 from datetime import timedelta, timezone
 from html import escape
 from aiogram import Router, F, Bot
+from aiogram.exceptions import TelegramAPIError
 from aiogram.types import BufferedInputFile, CallbackQuery, Message
 from aiogram.filters import Command
 
 from ..config import config
 from ..keyboards.menus import (
-    get_admin_menu_keyboard, get_main_menu_keyboard,
+    get_admin_menu_keyboard, get_bybit_session_input_keyboard, get_main_menu_keyboard,
     get_settings_exchange_keyboard, get_settings_input_keyboard,
 )
 from ..services.bybit_session_update import BybitUpdateError, make_update_form, replace_bybit_session
@@ -52,6 +53,18 @@ async def cancel_handler(message: Message, state: FSMContext) -> None:
 @router.callback_query(F.data == "bybit_session_update")
 async def cb_bybit_session_update(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
+    await state.set_state(AdminStates.waiting_for_bybit_session)
+    await callback.message.answer(
+        "Пришлите сюда значение secure-token из поля Value в Cookie-Editor. "
+        "Бот сразу удалит сообщение из чата и проверит токен на Bybit. "
+        "Для шифрования перед отправкой воспользуйтесь кнопкой ниже.",
+        reply_markup=get_bybit_session_input_keyboard(),
+    )
+
+
+@router.callback_query(F.data == "bybit_session_form")
+async def cb_bybit_session_form(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
     try:
         form = make_update_form()
     except BybitUpdateError as error:
@@ -69,22 +82,26 @@ async def cb_bybit_session_update(callback: CallbackQuery, state: FSMContext):
 @router.message(AdminStates.waiting_for_bybit_session, F.text)
 async def process_bybit_session_update(message: Message, state: FSMContext):
     try:
-        count, expiry = await replace_bybit_session(message.text.strip())
+        deleted = await message.delete()
+    except TelegramAPIError as error:
+        logger.warning("source=telegram event=bybit_input_delete_failed error_kind=%s", type(error).__name__)
+        deleted = False
+    notice = "" if deleted else "\n\nTelegram не подтвердил удаление исходного сообщения. Удалите его из чата вручную."
+
+    keyboard = get_bybit_session_input_keyboard()
+    try:
+        count, expiry = await replace_bybit_session(message.text)
     except BybitUpdateError as error:
-        await message.answer(str(error), reply_markup=get_settings_input_keyboard())
-        return
+        response = str(error)
     except OSError as error:
         logger.warning("source=bybit_session event=update_storage_error error_kind=%s", type(error).__name__)
-        await message.answer("Не удалось записать сессию на сервере. Повторите попытку.",
-                             reply_markup=get_settings_input_keyboard())
-        return
-
-    await state.clear()
-    deadline = expiry.astimezone(timezone(timedelta(hours=3))).strftime("%d.%m.%Y в %H:%M МСК")
-    await message.answer(
-        f"✅ Сессия Bybit обновлена. Получено объявлений USDT/RUB: {count}.\nСрок действия — до {deadline}.",
-        reply_markup=get_settings_exchange_keyboard(is_admin=True),
-    )
+        response = "Не удалось записать сессию на сервере. Повторите попытку."
+    else:
+        await state.clear()
+        deadline = expiry.astimezone(timezone(timedelta(hours=3))).strftime("%d.%m.%Y в %H:%M МСК")
+        response = f"✅ Сессия Bybit обновлена. Получено объявлений USDT/RUB: {count}.\nСрок действия — до {deadline}."
+        keyboard = get_settings_exchange_keyboard(is_admin=True)
+    await message.answer(response + notice, reply_markup=keyboard)
 
 @router.callback_query(F.data == "admin_menu")
 async def cb_admin_menu(callback: CallbackQuery, state: FSMContext):

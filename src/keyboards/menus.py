@@ -56,6 +56,12 @@ def get_settings_input_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
+def get_bybit_session_input_keyboard() -> InlineKeyboardMarkup:
+    buttons = get_settings_input_keyboard().inline_keyboard
+    buttons.insert(0, [InlineKeyboardButton(text="Отправить с шифрованием", callback_data="bybit_session_form")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
 def get_settings_bc_menu_keyboard() -> InlineKeyboardMarkup:
     """BestChange sub-menu: choose what to configure."""
     buttons = [
