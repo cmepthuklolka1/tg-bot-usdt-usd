@@ -43,22 +43,25 @@ def load_session(path):
     return cookie.strip(), user_agent.strip()
 
 
-def session_expires_at(cookie):
+def get_secure_token(cookie):
     for pair in cookie.split(";"):
         name, _, token = pair.strip().partition("=")
-        if name != "secure-token":
-            continue
-        parts = token.split(".")
-        if len(parts) != 3:
-            return None
-        payload = parts[1] + "=" * (-len(parts[1]) % 4)
-        try:
-            claims = json.loads(base64.urlsafe_b64decode(payload))
-        except ValueError:
-            return None
-        expiry = claims.get("exp") if isinstance(claims, dict) else None
-        return expiry if type(expiry) in (int, float) and 0 <= expiry < float("inf") else None
-    return None
+        if name == "secure-token":
+            return token
+    return ""
+
+
+def session_expires_at(cookie):
+    parts = get_secure_token(cookie).split(".")
+    if len(parts) != 3:
+        return None
+    payload = parts[1] + "=" * (-len(parts[1]) % 4)
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(payload))
+    except ValueError:
+        return None
+    expiry = claims.get("exp") if isinstance(claims, dict) else None
+    return expiry if type(expiry) in (int, float) and 0 <= expiry < float("inf") else None
 
 
 def session_is_expired(cookie):

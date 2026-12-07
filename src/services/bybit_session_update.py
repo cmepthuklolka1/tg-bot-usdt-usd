@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from ..config import config
-from ..utils.bybit_session import DEFAULT_USER_AGENT, load_session, session_expires_at
+from ..utils.bybit_session import DEFAULT_USER_AGENT, get_secure_token, load_session, session_expires_at
 from ..utils.storage import _write_json_atomic
 from .bybit_p2p import fetch_bybit_offers
 
@@ -29,6 +29,17 @@ update_lock = asyncio.Lock()
 
 class BybitUpdateError(Exception):
     """A session update failure with a message suitable for Telegram."""
+
+
+def masked_current_token():
+    try:
+        cookie, _ = load_session(config.bybit_session_path)
+    except (OSError, ValueError, AttributeError):
+        return None
+    token = get_secure_token(cookie)
+    if len(token) <= 16 or not TOKEN.fullmatch(token):
+        return None
+    return f"{token[:8]}…{token[-8:]}"
 
 
 def load_update_key():

@@ -4,6 +4,7 @@ import os
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -118,6 +119,19 @@ class BybitSessionUpdateTests(unittest.IsolatedAsyncioTestCase):
             callbacks = {button.callback_data for row in buttons for button in row}
             self.assertEqual("bybit_session_update" in callbacks, is_admin)
 
+    def test_preview_reads_only_secure_token_from_supported_session_formats(self):
+        token, _ = load_session(self.path)
+        token = token.removeprefix("secure-token=")
+        cookie = f"first=private-value; secure-token={token}; last=private-value"
+        for contents in (self.previous.decode(), f"Cookie: {cookie}", f"curl 'https://example.com' -b '{cookie}'"):
+            self.path.write_text(contents, encoding="utf-8")
+            self.assertEqual(update.masked_current_token(), f"{token[:8]}…{token[-8:]}")
+
+        self.path.write_text("secure-token=small.jwt.value", encoding="utf-8")
+        self.assertIsNone(update.masked_current_token())
+        self.path.unlink()
+        self.assertIsNone(update.masked_current_token())
+
     async def test_private_admin_callback_and_message_use_the_registered_handlers(self):
         dispatcher = Dispatcher()
         dispatcher.include_routers(user.router, admin.router)
@@ -142,7 +156,11 @@ class BybitSessionUpdateTests(unittest.IsolatedAsyncioTestCase):
 
             await dispatcher.feed_update(bot, Update.model_validate({"update_id": 2, "callback_query": callback}))
             document.assert_not_awaited()
-            self.assertIn("Пришлите сюда значение secure-token", answer.await_args.args[0])
+            prompt = answer.await_args.args[0]
+            old_token = fixture_token(self.now + 600)
+            self.assertIn("Пришлите сюда значение secure-token", prompt)
+            self.assertIn(f"{old_token[:8]}…{old_token[-8:]}", prompt)
+            self.assertNotIn(old_token, prompt)
             keyboard = answer.await_args.kwargs["reply_markup"]
 
             async def verify(*, candidate):
@@ -153,8 +171,10 @@ class BybitSessionUpdateTests(unittest.IsolatedAsyncioTestCase):
             self.fetch.side_effect = verify
             submitted = {**message, "message_id": 11, "from": sender, "text": self.token}
             await dispatcher.feed_update(bot, Update.model_validate({"update_id": 3, "message": submitted}))
-            self.assertIn("Сессия Bybit обновлена", answer.await_args.args[0])
-            self.assertNotIn(self.token, answer.await_args.args[0])
+            response = answer.await_args.args[0]
+            expiry = datetime.fromtimestamp(self.now + 3600, timezone(timedelta(hours=3)))
+            self.assertIn(f"Новый токен действует до {expiry:%d.%m.%Y в %H:%M:%S} МСК", response)
+            self.assertNotIn(self.token, response)
 
             form_button = keyboard.inline_keyboard[0][0]
             encrypted = {**callback, "data": form_button.callback_data}

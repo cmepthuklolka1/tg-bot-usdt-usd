@@ -11,7 +11,7 @@ from ..keyboards.menus import (
     get_admin_menu_keyboard, get_bybit_session_input_keyboard, get_main_menu_keyboard,
     get_settings_exchange_keyboard, get_settings_input_keyboard,
 )
-from ..services.bybit_session_update import BybitUpdateError, make_update_form, replace_bybit_session
+from ..services.bybit_session_update import BybitUpdateError, make_update_form, masked_current_token, replace_bybit_session
 from ..utils.storage import WhitelistStorage, BannedSellersStorage
 
 from aiogram.fsm.context import FSMContext
@@ -54,8 +54,10 @@ async def cancel_handler(message: Message, state: FSMContext) -> None:
 async def cb_bybit_session_update(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
     await state.set_state(AdminStates.waiting_for_bybit_session)
+    token_preview = masked_current_token()
+    current = f"Текущий токен — {token_preview}" if token_preview else "Текущий токен недоступен для сверки."
     await callback.message.answer(
-        "Пришлите сюда значение secure-token из поля Value в Cookie-Editor. "
+        f"{current}\n\nПришлите сюда значение secure-token из поля Value в Cookie-Editor. "
         "Бот сразу удалит сообщение из чата и проверит токен на Bybit. "
         "Для шифрования перед отправкой воспользуйтесь кнопкой ниже.",
         reply_markup=get_bybit_session_input_keyboard(),
@@ -98,8 +100,8 @@ async def process_bybit_session_update(message: Message, state: FSMContext):
         response = "Не удалось записать сессию на сервере. Повторите попытку."
     else:
         await state.clear()
-        deadline = expiry.astimezone(timezone(timedelta(hours=3))).strftime("%d.%m.%Y в %H:%M МСК")
-        response = f"✅ Сессия Bybit обновлена. Получено объявлений USDT/RUB: {count}.\nСрок действия — до {deadline}."
+        deadline = expiry.astimezone(timezone(timedelta(hours=3))).strftime("%d.%m.%Y в %H:%M:%S МСК")
+        response = f"✅ Сессия Bybit обновлена. Новый токен действует до {deadline}.\nПолучено объявлений USDT/RUB: {count}."
         keyboard = get_settings_exchange_keyboard(is_admin=True)
     await message.answer(response + notice, reply_markup=keyboard)
 
