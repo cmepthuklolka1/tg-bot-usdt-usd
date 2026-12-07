@@ -1,6 +1,8 @@
 import asyncio
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 os.environ.setdefault("BOT_TOKEN", "test-token")
@@ -33,7 +35,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         fetch = AsyncMock()
         with patch.object(main.collector, "get", fetch):
             await main.warm_sources()
-        self.assertEqual({call.args[0] for call in fetch.call_args_list}, {"cbrf", "antarctic"})
+        self.assertEqual({call.args[0] for call in fetch.call_args_list}, {"cbrf", "antarctic", "bybit"})
 
     async def test_failed_user_does_not_abort_updates_for_others(self):
         pins = Mock()
@@ -58,3 +60,20 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await reports.recovery_task()
         self.assertTrue(observed[0][1]["force"])
+
+    async def test_background_loop_reads_bybit_expiry_without_any_rate_requests(self):
+        tick = AsyncMock(side_effect=[None, asyncio.CancelledError()])
+        notify = AsyncMock()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bybit_session.json"
+            path.write_text('{"cookie":"secure-token=header.eyJleHAiOjF9.sig"}', encoding="utf-8")
+            with (
+                patch.object(reports.config, "bybit_session_path", path),
+                patch.object(reports.asyncio, "sleep", tick),
+                patch.object(reports.monitor, "notify_bybit_session_expiry", notify),
+                patch.object(reports.monitor, "needs_recovery", return_value=False),
+                patch.object(reports.token_manager, "get_access_token", AsyncMock()),
+            ):
+                with self.assertRaises(asyncio.CancelledError):
+                    await reports.recovery_task()
+        notify.assert_awaited_once_with(1)

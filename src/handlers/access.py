@@ -35,7 +35,4 @@ class AccessMiddleware(BaseMiddleware):
             if isinstance(event, CallbackQuery):
                 await event.answer("Откройте личный чат с ботом.", show_alert=True)
             return
-        if self.admin_only and isinstance(event, Message) and event.text is None:
-            await event.answer("Отправьте текстовое сообщение с ID или именем продавца.")
-            return
         return await handler(event, data)
