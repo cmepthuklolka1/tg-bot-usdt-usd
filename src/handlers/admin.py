@@ -1,5 +1,5 @@
 import logging
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from html import escape
 from aiogram import Router, F, Bot
 from aiogram.exceptions import TelegramAPIError
@@ -11,7 +11,7 @@ from ..keyboards.menus import (
     get_admin_menu_keyboard, get_main_menu_keyboard,
     get_settings_exchange_keyboard, get_settings_input_keyboard,
 )
-from ..services.bybit_session_update import BybitUpdateError, masked_current_token, replace_bybit_session
+from ..services.bybit_session_update import BybitUpdateError, current_session_info, replace_bybit_session
 from ..utils.storage import WhitelistStorage, BannedSellersStorage
 
 from aiogram.fsm.context import FSMContext
@@ -42,6 +42,10 @@ class AdminStates(StatesGroup):
     waiting_for_bybit_session = State()
 
 
+def _format_bybit_expiry(expiry: datetime) -> str:
+    return expiry.astimezone(timezone(timedelta(hours=3))).strftime("%d.%m.%Y в %H:%M:%S МСК")
+
+
 async def _show_admin_prompt(message: Message, state: FSMContext, text: str, next_state: State):
     if await show_screen(message.bot, message.chat.id, text, get_admin_menu_keyboard()):
         await state.set_state(next_state)
@@ -61,11 +65,16 @@ async def cancel_handler(message: Message, state: FSMContext) -> None:
 @router.callback_query(F.data.in_({"bybit_session_update", "bybit_session_form"}))
 async def cb_bybit_session_update(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
-    token_preview = masked_current_token()
+    token_preview, expires_at = current_session_info()
     current = f"Текущий токен — {token_preview}" if token_preview else "Текущий токен недоступен для сверки."
+    if expires_at is None:
+        expiry_text = "Срок действия не удалось определить."
+    else:
+        label = "Срок действия истёк" if expires_at <= datetime.now(timezone.utc) else "Действует до"
+        expiry_text = f"{label} {_format_bybit_expiry(expires_at)}."
     if await show_callback_screen(
         callback,
-        f"{current}\n\nПришлите сюда значение secure-token из поля Value в Cookie-Editor. "
+        f"{current}\n{expiry_text}\n\nПришлите сюда значение secure-token из поля Value в Cookie-Editor. "
         "Бот сразу удалит сообщение из чата и проверит токен на Bybit.",
         get_settings_input_keyboard(),
     ):
@@ -95,7 +104,7 @@ async def process_bybit_session_update(message: Message, state: FSMContext):
         response = "Не удалось записать сессию на сервере. Повторите попытку."
     else:
         await state.clear()
-        deadline = expiry.astimezone(timezone(timedelta(hours=3))).strftime("%d.%m.%Y в %H:%M:%S МСК")
+        deadline = _format_bybit_expiry(expiry)
         response = f"✅ Сессия Bybit обновлена. Новый токен действует до {deadline}.\nПолучено объявлений USDT/RUB: {count}."
         keyboard = get_settings_exchange_keyboard(is_admin=True)
     await show_screen(message.bot, message.chat.id, response + notice, keyboard)

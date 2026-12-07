@@ -116,18 +116,30 @@ class BybitSessionUpdateTests(unittest.IsolatedAsyncioTestCase):
             callbacks = {button.callback_data for row in buttons for button in row}
             self.assertEqual("bybit_session_update" in callbacks, is_admin)
 
-    def test_preview_reads_only_secure_token_from_supported_session_formats(self):
+    def test_preview_and_expiry_come_from_secure_token_in_supported_formats(self):
         token, _ = load_session(self.path)
         token = token.removeprefix("secure-token=")
         cookie = f"first=private-value; secure-token={token}; last=private-value"
+        expiry = datetime.fromtimestamp(self.now + 600, timezone.utc)
         for contents in (self.previous.decode(), f"Cookie: {cookie}", f"curl 'https://example.com' -b '{cookie}'"):
             self.path.write_text(contents, encoding="utf-8")
-            self.assertEqual(update.masked_current_token(), f"{token[:8]}…{token[-8:]}")
+            self.assertEqual(update.current_session_info(), (f"{token[:8]}…{token[-8:]}", expiry))
 
         self.path.write_text("secure-token=small.jwt.value", encoding="utf-8")
-        self.assertIsNone(update.masked_current_token())
+        self.assertEqual(update.current_session_info(), (None, None))
+        token = fixture_token(10**20)
+        self.path.write_text(f"secure-token={token}", encoding="utf-8")
+        self.assertEqual(update.current_session_info(), (f"{token[:8]}…{token[-8:]}", None))
         self.path.unlink()
-        self.assertIsNone(update.masked_current_token())
+        self.assertEqual(update.current_session_info(), (None, None))
+
+    async def test_update_prompt_shows_the_expiry_of_an_expired_session(self):
+        token = fixture_token(self.now - 1)
+        self.path.write_text(f"secure-token={token}", encoding="utf-8")
+        expiry = datetime.fromtimestamp(self.now - 1, timezone(timedelta(hours=3)))
+        with patch.object(admin, "show_callback_screen", new_callable=AsyncMock) as show:
+            await admin.cb_bybit_session_update(AsyncMock(), AsyncMock())
+        self.assertIn(f"Срок действия истёк {expiry:%d.%m.%Y в %H:%M:%S} МСК", show.await_args.args[1])
 
     async def test_private_admin_callback_and_message_use_the_registered_handlers(self):
         dispatcher = Dispatcher()
@@ -159,6 +171,8 @@ class BybitSessionUpdateTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Пришлите сюда значение secure-token", prompt)
             self.assertIn(f"{old_token[:8]}…{old_token[-8:]}", prompt)
             self.assertNotIn(old_token, prompt)
+            old_expiry = datetime.fromtimestamp(self.now + 600, timezone(timedelta(hours=3)))
+            self.assertIn(f"Действует до {old_expiry:%d.%m.%Y в %H:%M:%S} МСК", prompt)
             keyboard = edit.await_args.kwargs["reply_markup"]
             self.assertEqual([[button.callback_data for button in row] for row in keyboard.inline_keyboard],
                              [["settings_menu"]])
@@ -179,6 +193,7 @@ class BybitSessionUpdateTests(unittest.IsolatedAsyncioTestCase):
             stale_button = {**callback, "data": "bybit_session_form"}
             await dispatcher.feed_update(bot, Update.model_validate({"update_id": 4, "callback_query": stale_button}))
             self.assertIn("Пришлите сюда значение secure-token", edit.await_args.kwargs["text"])
+            self.assertIn(f"Действует до {expiry:%d.%m.%Y в %H:%M:%S} МСК", edit.await_args.kwargs["text"])
             document.assert_not_awaited()
             send.assert_not_awaited()
             self.assertEqual([call.kwargs["message_id"] for call in edit.await_args_list], [10, 10, 10])

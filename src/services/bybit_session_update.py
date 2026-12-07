@@ -29,15 +29,24 @@ class BybitUpdateError(Exception):
     """A session update failure with a message suitable for Telegram."""
 
 
-def masked_current_token():
+def _expiry_datetime(expires_at: int | float | None) -> datetime | None:
+    if expires_at is None:
+        return None
+    try:
+        return datetime.fromtimestamp(expires_at, timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def current_session_info() -> tuple[str | None, datetime | None]:
     try:
         cookie, _ = load_session(config.bybit_session_path)
     except (OSError, ValueError, AttributeError):
-        return None
+        return None, None
     token = get_secure_token(cookie)
     if len(token) <= 16 or not TOKEN.fullmatch(token):
-        return None
-    return f"{token[:8]}…{token[-8:]}"
+        return None, None
+    return f"{token[:8]}…{token[-8:]}", _expiry_datetime(session_expires_at(cookie))
 
 
 def load_update_key():
@@ -84,10 +93,7 @@ async def replace_bybit_session(value):
     else:
         raise BybitUpdateError("Скопируйте целиком значение secure-token из поля Value в Cookie-Editor.")
     expires = session_expires_at(cookie)
-    try:
-        expiry_date = datetime.fromtimestamp(expires, timezone.utc) if expires is not None else None
-    except (OverflowError, OSError, ValueError):
-        expiry_date = None
+    expiry_date = _expiry_datetime(expires)
     if expiry_date is None or expires <= time.time():
         raise BybitUpdateError("Срок нового токена уже истёк или не читается. Возьмите свежую сессию из Bybit.")
 
