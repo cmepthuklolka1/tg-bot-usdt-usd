@@ -1,5 +1,7 @@
+import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,15 +14,32 @@ from src.domain.models import P2PItem
 from src.services import bybit_p2p
 from src.services.bybit_p2p import filter_bybit_offers
 from src.services.bestchange import parse_bestchange_html
+from src.services.reports import RateCollector
 from src.utils.http import HTTPFailure
 
 
 class ServiceContractTests(unittest.TestCase):
     def test_bybit_amount_must_fit_limits_and_available_volume(self):
-        def offer(name, minimum=1000, maximum=100000, quantity=1000):
-            return P2PItem(id=name, nickName=name, price=80, quantity=quantity, minAmount=minimum, maxAmount=maximum, payments=["40"])
-        items = [offer("ok"), offer("too_big_min", minimum=60000), offer("too_small_max", maximum=40000), offer("no_volume", quantity=100), offer("banned")]
+        def offer(name, minimum=1000, maximum=100000, available=1000):
+            return P2PItem(id=name, nickName=name, price=80, quantity=1000, lastQuantity=available,
+                           minAmount=minimum, maxAmount=maximum, payments=["40"])
+        items = [offer("ok"), offer("too_big_min", minimum=60000), offer("too_small_max", maximum=40000),
+                 offer("no_volume", available=100), offer("banned")]
         self.assertEqual([x.nickName for x in filter_bybit_offers(items, 50000, {"BANNED"})], ["ok"])
+
+    def test_bybit_cache_requires_remaining_quantity_and_keeps_other_sources(self):
+        stamp = time.time()
+        offer = dict(id="1", nickName="seller", price="80", quantity="2000",
+                     minAmount="1000", maxAmount="150000", payments=["40"])
+        saved = {"bybit": {"fetched_at": stamp, "value": [offer]},
+                 "uniswap": {"fetched_at": stamp, "value": 0.1}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rates.json"
+            path.write_text(json.dumps(saved), encoding="utf-8")
+            self.assertEqual(set(RateCollector(path).last_good), {"uniswap"})
+            offer["lastQuantity"] = "1250"
+            path.write_text(json.dumps(saved), encoding="utf-8")
+            self.assertEqual(RateCollector(path).last_good["bybit"].value[0].lastQuantity, 1250)
 
     def test_bestchange_fixture_skips_zero_and_invalid_rows_before_dedup(self):
         html = '''<table id="content_table"><tbody>
@@ -40,7 +59,7 @@ class ServiceContractTests(unittest.TestCase):
 
 class BybitSessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_authorized_request_uses_current_file_and_disallows_redirects(self):
-        offer = dict(id="1", nickName="seller", price="80", quantity="2000",
+        offer = dict(id="1", nickName="seller", price="80", quantity="2000", lastQuantity="1250",
                      minAmount="1000", maxAmount="150000", payments=["40"])
         data = {"ret_code": 0, "ret_msg": "SUCCESS", "result": {"count": 1, "items": [offer]}}
         post = AsyncMock(return_value=SimpleNamespace(status_code=200, json=lambda: data))
@@ -57,6 +76,8 @@ class BybitSessionTests(unittest.IsolatedAsyncioTestCase):
         first, second = post.await_args_list
         self.assertEqual(first.args[0], "https://www.bybit.com/x-api/fiat/otc/item/online")
         self.assertFalse(first.kwargs["allow_redirects"])
+        self.assertIs(first.kwargs["json"]["canTrade"], True)
+        self.assertEqual(first.kwargs["json"]["payment"], ["14", "18", "40"])
         self.assertEqual(first.kwargs["headers"]["Cookie"], "secure-token=first")
         self.assertEqual(second.kwargs["headers"]["Cookie"], "secure-token=second")
         self.assertEqual(second.kwargs["headers"]["User-Agent"], "example")

@@ -50,7 +50,7 @@ PAYLOAD = {
     "page": "1",
     "amount": "",
     "authMaker": False,
-    "canTrade": False
+    "canTrade": True,  # Only ads eligible for the authenticated account.
 }
 
 
@@ -90,7 +90,7 @@ def filter_bybit_offers(items: list[P2PItem], amount: float, banned=None) -> lis
     banned_lower = {name.lower() for name in (banned_storage.get_banned() if banned is None else banned)}
     return [item for item in items
             if item.minAmount <= amount <= item.maxAmount
-            and item.quantity * item.price >= amount
+            and item.lastQuantity * item.price >= amount
             and set(item.payments) & WANTED_PAYMENT_IDS
             and item.nickName.lower() not in banned_lower]
 
