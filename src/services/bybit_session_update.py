@@ -14,7 +14,14 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from ..config import config
-from ..utils.bybit_session import DEFAULT_USER_AGENT, get_secure_token, load_session, session_expires_at
+from ..utils.bybit_session import (
+    DEFAULT_USER_AGENT,
+    MOBILE_USER_AGENT,
+    default_user_agent_for_cookie,
+    get_secure_token,
+    load_session,
+    session_expires_at,
+)
 from ..utils.storage import _write_json_atomic
 from .bybit_p2p import fetch_bybit_offers
 
@@ -106,8 +113,15 @@ async def replace_bybit_session(value):
             previous_expiry = None
         if previous_expiry is not None and expires <= previous_expiry:
             raise BybitUpdateError("Этот токен уже установлен или истекает раньше текущего. Используйте более свежую сессию.")
+        primary_ua = default_user_agent_for_cookie(cookie)
+        alternate_ua = MOBILE_USER_AGENT if primary_ua == DEFAULT_USER_AGENT else DEFAULT_USER_AGENT
+        selected_ua = primary_ua
         try:
-            offers = await fetch_bybit_offers(candidate=(cookie, DEFAULT_USER_AGENT))
+            try:
+                offers = await fetch_bybit_offers(candidate=(cookie, primary_ua))
+            except ValueError:
+                selected_ua = alternate_ua
+                offers = await fetch_bybit_offers(candidate=(cookie, alternate_ua))
         except Exception as error:
             logger.warning("source=bybit_session event=update_rejected error_kind=%s", type(error).__name__)
             raise BybitUpdateError("Bybit не вернул объявления с новой сессией. Продолжаем использовать текущую.") from None
@@ -115,6 +129,9 @@ async def replace_bybit_session(value):
             raise BybitUpdateError("Новая сессия истекла во время проверки. Возьмите свежий токен.")
         if previous != (path.read_bytes() if path.exists() else None):
             raise BybitUpdateError("Файл сессии обновился во время проверки. Повторите операцию с самым свежим токеном.")
-        _write_json_atomic(path, {"cookie": cookie})
+        payload = {"cookie": cookie}
+        if selected_ua != DEFAULT_USER_AGENT:
+            payload["user_agent"] = selected_ua
+        _write_json_atomic(path, payload)
 
     return len(offers), expiry_date

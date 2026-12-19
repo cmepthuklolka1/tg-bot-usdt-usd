@@ -1,4 +1,5 @@
 import logging
+import re
 from functools import partial
 
 from curl_cffi import CurlOpt
@@ -75,11 +76,40 @@ async def fetch_bybit_offers(*, candidate: tuple[str, str] | None = None) -> lis
     if response.status_code != 200:
         raise HTTPFailure(response.status_code)
 
-    data = response.json()
+    try:
+        data = response.json()
+    except ValueError:
+        headers_map = getattr(response, "headers", None) or {}
+        content_type = re.sub(r"[^A-Za-z0-9_;=/ .+-]", "", str(headers_map.get("content-type", "")))[:60]
+        logger.warning(
+            "source=bybit event=response_rejected reason=non_json http_status=%s content_type=%s",
+            response.status_code, content_type,
+        )
+        raise
     if not isinstance(data, dict) or data.get("ret_code") != 0:
+        ret_code = data.get("ret_code") if isinstance(data, dict) else type(data).__name__
+        raw_msg = data.get("ret_msg", "") if isinstance(data, dict) else ""
+        ret_msg = re.sub(r"[^A-Za-z0-9 _.:,/+()-]", "", str(raw_msg))[:80]
+        logger.warning(
+            "source=bybit event=response_rejected reason=ret_code ret_code=%s ret_msg=%r",
+            ret_code, ret_msg,
+        )
         raise ValueError("Bybit returned a non-success status")
-    result = BybitP2PResponse.model_validate(data).result
+    try:
+        result = BybitP2PResponse.model_validate(data).result
+    except Exception as error:
+        logger.warning(
+            "source=bybit event=response_rejected reason=schema_invalid error_kind=%s",
+            type(error).__name__,
+        )
+        raise
     if not result.items:
+        raw_result = data.get("result")
+        result_count = raw_result.get("count") if isinstance(raw_result, dict) else None
+        logger.warning(
+            "source=bybit event=response_rejected reason=empty_items ret_code=%s result_count=%s",
+            data.get("ret_code"), result_count,
+        )
         # Bybit also returns HTTP 200 and an empty list when the session is rejected.
         raise ValueError("Bybit returned no RUB listings; check the session")
     return result.items

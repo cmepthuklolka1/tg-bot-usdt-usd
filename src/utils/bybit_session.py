@@ -10,15 +10,42 @@ DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
+MOBILE_USER_AGENT = (
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+)
+
+
+def _token_claims(cookie):
+    parts = get_secure_token(cookie).split(".")
+    if len(parts) != 3:
+        return None
+    payload = parts[1] + "=" * (-len(parts[1]) % 4)
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(payload))
+    except ValueError:
+        return None
+    return claims if isinstance(claims, dict) else None
+
+
+def default_user_agent_for_cookie(cookie):
+    """Match Bybit's JWT platform claim (p=2 is mobile web, p=3 is desktop web)."""
+    claims = _token_claims(cookie)
+    if claims and claims.get("p") == 2:
+        return MOBILE_USER_AGENT
+    return DEFAULT_USER_AGENT
 
 
 def load_session(path):
     cookie = path.read_text(encoding="utf-8-sig").strip()
-    user_agent = DEFAULT_USER_AGENT
+    user_agent = None
+    has_explicit_ua = False
     if cookie.startswith("{"):
         data = json.loads(cookie)
         cookie = data.get("cookie", "")
-        user_agent = data.get("user_agent", user_agent)
+        if "user_agent" in data:
+            user_agent = data["user_agent"]
+            has_explicit_ua = True
     elif cookie and cookie.split(maxsplit=1)[0] in {"curl", "curl.exe"}:
         # Parse a DevTools Copy as cURL (bash) export as data.
         args = iter(shlex.split(cookie.replace("\\\n", " "))[1:])
@@ -32,8 +59,12 @@ def load_session(path):
                     cookie = value
                 elif name.lower() == "user-agent":
                     user_agent = value
+                    has_explicit_ua = True
     elif cookie.lower().startswith("cookie:"):
         cookie = cookie[7:]
+
+    if not has_explicit_ua:
+        user_agent = default_user_agent_for_cookie(cookie)
 
     for value in (cookie, user_agent):
         if not isinstance(value, str) or not value.strip() or not value.isascii() or not value.isprintable():
@@ -52,15 +83,8 @@ def get_secure_token(cookie):
 
 
 def session_expires_at(cookie):
-    parts = get_secure_token(cookie).split(".")
-    if len(parts) != 3:
-        return None
-    payload = parts[1] + "=" * (-len(parts[1]) % 4)
-    try:
-        claims = json.loads(base64.urlsafe_b64decode(payload))
-    except ValueError:
-        return None
-    expiry = claims.get("exp") if isinstance(claims, dict) else None
+    claims = _token_claims(cookie)
+    expiry = claims.get("exp") if claims else None
     return expiry if type(expiry) in (int, float) and 0 <= expiry < float("inf") else None
 
 
