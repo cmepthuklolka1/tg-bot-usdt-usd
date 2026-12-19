@@ -23,7 +23,7 @@ from src.handlers import admin, user
 from src.keyboards.menus import get_settings_exchange_keyboard
 from src.services import bybit_session_update as update
 from src.services.publishing import ReportPublisher
-from src.utils.bybit_session import DEFAULT_USER_AGENT, load_session
+from src.utils.bybit_session import DEFAULT_USER_AGENT, MOBILE_USER_AGENT, default_user_agent_for_cookie, load_session
 from src.utils.storage import PinnedMessageStorage
 
 
@@ -31,8 +31,9 @@ def b64(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
-def fixture_token(expiry):
-    return f"eyJhbGciOiJIUzI1NiJ9.{b64(json.dumps({'exp': expiry}).encode())}.Zml4dHVyZQ"
+def fixture_token(expiry, **extra_claims):
+    claims = {"exp": expiry, **extra_claims}
+    return f"eyJhbGciOiJIUzI1NiJ9.{b64(json.dumps(claims).encode())}.Zml4dHVyZQ"
 
 
 class BybitSessionUpdateTests(unittest.IsolatedAsyncioTestCase):
@@ -214,3 +215,43 @@ class BybitSessionUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(self.token, response)
         self.fetch.assert_awaited_once()
         state.clear.assert_awaited_once()
+
+    async def test_mobile_platform_token_uses_and_persists_mobile_user_agent(self):
+        mobile_token = fixture_token(self.now + 7200, p=2)
+        desktop_token = fixture_token(self.now + 7200, p=3)
+        self.assertEqual(default_user_agent_for_cookie(f"secure-token={mobile_token}"), MOBILE_USER_AGENT)
+        self.assertEqual(default_user_agent_for_cookie(f"secure-token={desktop_token}"), DEFAULT_USER_AGENT)
+
+        async def verify(*, candidate):
+            self.assertEqual(candidate, (f"secure-token={mobile_token}", MOBILE_USER_AGENT))
+            return [object()]
+
+        self.fetch.side_effect = verify
+        count, _ = await update.replace_bybit_session(mobile_token)
+        self.assertEqual(count, 1)
+        self.assertEqual(load_session(self.path), (f"secure-token={mobile_token}", MOBILE_USER_AGENT))
+        stored = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(stored["user_agent"], MOBILE_USER_AGENT)
+
+        # Even if user_agent is omitted from disk, load_session infers MOBILE_USER_AGENT for p=2.
+        self.path.write_text(json.dumps({"cookie": f"secure-token={mobile_token}"}), encoding="utf-8")
+        self.assertEqual(load_session(self.path), (f"secure-token={mobile_token}", MOBILE_USER_AGENT))
+
+        # Explicit user_agent in JSON still takes precedence.
+        self.path.write_text(json.dumps({"cookie": f"secure-token={mobile_token}", "user_agent": "CustomUA/1.0"}), encoding="utf-8")
+        self.assertEqual(load_session(self.path), (f"secure-token={mobile_token}", "CustomUA/1.0"))
+
+    async def test_update_falls_back_to_alternate_user_agent_when_primary_rejected(self):
+        seen = []
+
+        async def verify(*, candidate):
+            seen.append(candidate)
+            if candidate[1] == DEFAULT_USER_AGENT:
+                raise ValueError("Bybit returned no RUB listings; check the session")
+            return [object(), object()]
+
+        self.fetch.side_effect = verify
+        count, _ = await update.replace_bybit_session(self.token)
+        self.assertEqual(count, 2)
+        self.assertEqual([ua for _, ua in seen], [DEFAULT_USER_AGENT, MOBILE_USER_AGENT])
+        self.assertEqual(load_session(self.path), (f"secure-token={self.token}", MOBILE_USER_AGENT))
