@@ -1,24 +1,26 @@
 import logging
 from aiogram import Router, F
 from aiogram.enums import ContentType
-from aiogram.types import Message, CallbackQuery
+from aiogram.exceptions import TelegramAPIError
+from aiogram.types import InlineKeyboardMarkup, Message, CallbackQuery
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 
 from ..config import config
 from ..keyboards.menus import (
-    get_main_menu_keyboard,
+    get_main_menu_keyboard, get_rates_keyboard,
     get_settings_exchange_keyboard, get_settings_mode_keyboard, get_settings_input_keyboard,
     get_settings_bc_menu_keyboard, get_settings_bc_payment_keyboard, get_settings_bc_coin_keyboard,
     get_settings_bybit_menu_keyboard, get_settings_bybit_amount_keyboard,
 )
 from ..services.reports import _format_amount_label, _format_bc_line, _format_bybit_line, _apply_display_settings
 from ..utils.storage import (
-    WhitelistStorage, PinnedMessageStorage, UserSettingsStorage, DISPLAY_DEFAULTS,
+    WhitelistStorage, UserSettingsStorage,
 )
 
 from .access import AccessMiddleware
+from .screens import show_callback_screen, show_screen
 
 router = Router()
 router.message.outer_middleware(AccessMiddleware())
@@ -26,6 +28,7 @@ router.callback_query.outer_middleware(AccessMiddleware())
 logger = logging.getLogger(__name__)
 storage = WhitelistStorage()
 settings_storage = UserSettingsStorage()
+MAIN_MENU_TEXT = "Привет! Я приватный бот для мониторинга курсов USD/USD\u200bT.\nВыберите нужное действие в меню ниже:"
 
 
 @router.message(F.content_type == ContentType.PINNED_MESSAGE)
@@ -159,7 +162,7 @@ async def generate_rates_report(user_id: int | None = None) -> str:
 # ─── /start и /settings Commands ────────────────────────────
 
 @router.message(Command("start"))
-async def cmd_start(message: Message):
+async def cmd_start(message: Message, state: FSMContext):
     if not storage.is_allowed(message.from_user.id):
         await message.answer(
             "🔒 <b>Доступ ограничен</b>\n\n"
@@ -170,8 +173,8 @@ async def cmd_start(message: Message):
         return
 
     is_admin = message.from_user.id == config.admin_id
-    text = "Привет! Я приватный бот для мониторинга курсов USD/USD\u200bT.\nВыберите нужное действие в меню ниже:"
-    await message.answer(text, reply_markup=get_main_menu_keyboard(is_admin))
+    if await show_screen(message.bot, message.chat.id, MAIN_MENU_TEXT, get_main_menu_keyboard(is_admin)):
+        await state.clear()
 
 
 @router.message(Command("settings"))
@@ -183,16 +186,19 @@ async def cmd_settings(message: Message, state: FSMContext):
         )
         return
 
-    await state.clear()
     text = _format_settings_text(message.from_user.id)
-    await message.answer(text, reply_markup=get_settings_exchange_keyboard(), parse_mode="HTML")
+    keyboard = get_settings_exchange_keyboard(is_admin=message.from_user.id == config.admin_id)
+    if await show_screen(message.bot, message.chat.id, text, keyboard):
+        await state.clear()
 
 
 # ─── Rates Handlers ──────────────────────────────────────────
 
 @router.callback_query(F.data.in_({"show_rates", "refresh_rates"}))
-async def cb_show_rates(callback: CallbackQuery):
+async def cb_show_rates(callback: CallbackQuery, state: FSMContext | None = None):
     await callback.answer("Обновляю курсы…")
+    if state is not None:
+        await state.clear()
     from ..services.publishing import publisher
     try:
         text = await generate_rates_report(callback.from_user.id)
@@ -203,7 +209,20 @@ async def cb_show_rates(callback: CallbackQuery):
         published = False
     if not published:
         logger.warning("source=telegram event=report_update_deferred")
-        await callback.message.answer("⚠️ Не удалось завершить обновление курсов. Попробуйте ещё раз.")
+        keyboard = getattr(callback.message, "reply_markup", None) or get_rates_keyboard()
+        rows = [
+            [button.model_copy(update={"text": "⚠️ Курсы не обновились · Повторить"})
+             if button.callback_data in {"show_rates", "refresh_rates"} else button for button in row]
+            for row in keyboard.inline_keyboard
+        ]
+        if rows != keyboard.inline_keyboard:
+            try:
+                await callback.bot.edit_message_reply_markup(
+                    chat_id=callback.message.chat.id, message_id=callback.message.message_id,
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                )
+            except TelegramAPIError as error:
+                logger.warning("source=telegram event=report_feedback_failed error_kind=%s", type(error).__name__)
     else:
         logger.info("source=telegram event=report_displayed action=%s", callback.data)
 
@@ -217,43 +236,10 @@ async def cb_back_to_main(callback: CallbackQuery, state: FSMContext):
     if not storage.is_allowed(callback.from_user.id):
         return
 
-    await state.clear()
     await callback.answer()
     is_admin = callback.from_user.id == config.admin_id
-
-    # Если кнопка нажата в закреплённом сообщении с курсами — создаём новое,
-    # иначе — редактируем текущее сообщение на месте.
-    chat_id = callback.message.chat.id
-    pinned_storage = PinnedMessageStorage()
-    pinned_msg_id = pinned_storage.get_all().get(str(chat_id))
-
-    if pinned_msg_id == callback.message.message_id:
-        await callback.bot.send_message(
-            chat_id=chat_id,
-            text="Главное меню:",
-            reply_markup=get_main_menu_keyboard(is_admin),
-        )
-    else:
-        await _edit_or_send(
-            callback,
-            "Главное меню:",
-            get_main_menu_keyboard(is_admin),
-        )
-
-
-# ─── Settings Helpers ────────────────────────────────────────
-
-async def _edit_or_send(callback: CallbackQuery, text: str, reply_markup):
-    """Редактирует текущее сообщение; если не получается — отправляет новое."""
-    try:
-        await callback.message.edit_text(text=text, reply_markup=reply_markup, parse_mode="HTML")
-    except Exception:
-        await callback.bot.send_message(
-            chat_id=callback.message.chat.id,
-            text=text,
-            reply_markup=reply_markup,
-            parse_mode="HTML",
-        )
+    if await show_callback_screen(callback, "Главное меню", get_main_menu_keyboard(is_admin)):
+        await state.clear()
 
 
 # ─── Settings Handlers ───────────────────────────────────────
@@ -264,10 +250,11 @@ async def cb_settings_menu(callback: CallbackQuery, state: FSMContext):
         await callback.answer("Нет доступа.", show_alert=True)
         return
 
-    await state.clear()
     await callback.answer()
     text = _format_settings_text(callback.from_user.id)
-    await _edit_or_send(callback, text, get_settings_exchange_keyboard())
+    keyboard = get_settings_exchange_keyboard(is_admin=callback.from_user.id == config.admin_id)
+    if await show_callback_screen(callback, text, keyboard):
+        await state.clear()
 
 
 @router.callback_query(F.data.in_({"settings_bestchange_1", "settings_bestchange_2", "settings_bybit_1", "settings_bybit_2"}))
@@ -278,26 +265,27 @@ async def cb_settings_exchange(callback: CallbackQuery, state: FSMContext):
 
     exchange = callback.data.removeprefix("settings_")
 
-    # Сохраняем ID этого сообщения — в него будем редактировать после ввода текста
-    await state.update_data(exchange=exchange, settings_msg_id=callback.message.message_id)
     await callback.answer()
 
     if _is_bc(exchange):
         # BestChange: показываем суб-меню с выбором раздела
-        await state.set_state(SettingsStates.choosing_bc_section)
-        await _edit_or_send(
+        shown = await show_callback_screen(
             callback,
             _format_bc_menu_text(callback.from_user.id, exchange),
             get_settings_bc_menu_keyboard(),
         )
-    elif _is_bybit(exchange):
+        next_state = SettingsStates.choosing_bc_section
+    else:
         # Bybit: показываем суб-меню с выбором раздела
-        await state.set_state(SettingsStates.choosing_bybit_section)
-        await _edit_or_send(
+        shown = await show_callback_screen(
             callback,
             _format_bybit_menu_text(callback.from_user.id, exchange),
             get_settings_bybit_menu_keyboard(),
         )
+        next_state = SettingsStates.choosing_bybit_section
+    if shown:
+        await state.set_data({"exchange": exchange})
+        await state.set_state(next_state)
 
 
 @router.callback_query(SettingsStates.choosing_bc_section, F.data.in_({"bc_section_source", "bc_section_display"}))
@@ -315,31 +303,31 @@ async def cb_settings_bc_section(callback: CallbackQuery, state: FSMContext):
         pay_label = PAYMENT_SLUGS.get(payment, payment)
         coin_label = COIN_SLUGS.get(coin, coin)
         label = EXCHANGE_LABELS.get(exchange, exchange)
-        await state.set_state(SettingsStates.choosing_bc_payment)
-        await _edit_or_send(
+        shown = await show_callback_screen(
             callback,
             f"<b>{label} — источник данных</b>\nТекущий: {pay_label} → {coin_label}\n\nВыберите банк:",
             get_settings_bc_payment_keyboard(),
         )
+        next_state = SettingsStates.choosing_bc_payment
     else:
         # → выбор режима выдачи
         mode = current.get("mode", "positions")
         value = current.get("value", [1, 10])
         current_desc = f"первые {value}" if mode == "sequential" else f"позиции {', '.join(str(v) for v in value)}"
         label = EXCHANGE_LABELS.get(exchange, exchange)
-        await state.set_state(SettingsStates.choosing_mode)
-        await _edit_or_send(
+        shown = await show_callback_screen(
             callback,
             f"<b>{label} — выдача</b>\nТекущая настройка: {current_desc}\n\nВыберите режим отображения:",
             get_settings_mode_keyboard(),
         )
+        next_state = SettingsStates.choosing_mode
+    if shown:
+        await state.set_state(next_state)
 
 
 @router.callback_query(SettingsStates.choosing_bc_payment, F.data.startswith("bc_pay_"))
 async def cb_settings_bc_payment(callback: CallbackQuery, state: FSMContext):
     payment = callback.data.removeprefix("bc_pay_")
-    await state.update_data(payment=payment)
-    await state.set_state(SettingsStates.choosing_bc_coin)
     await callback.answer()
 
     data = await state.get_data()
@@ -350,11 +338,13 @@ async def cb_settings_bc_payment(callback: CallbackQuery, state: FSMContext):
     coin_label = COIN_SLUGS.get(coin, coin)
     label = EXCHANGE_LABELS.get(exchange, exchange)
 
-    await _edit_or_send(
+    if await show_callback_screen(
         callback,
         f"<b>{label} — источник данных</b>\nБанк: {pay_label}\nТекущий актив: {coin_label}\n\nВыберите актив:",
         get_settings_bc_coin_keyboard(),
-    )
+    ):
+        await state.update_data(payment=payment)
+        await state.set_state(SettingsStates.choosing_bc_coin)
 
 
 @router.callback_query(SettingsStates.choosing_bc_coin, F.data.startswith("bc_coin_"))
@@ -379,13 +369,13 @@ async def cb_settings_bc_coin(callback: CallbackQuery, state: FSMContext):
     pay_label = PAYMENT_SLUGS.get(payment, payment)
     coin_label = COIN_SLUGS.get(coin, coin)
 
-    await state.set_state(SettingsStates.choosing_bc_section)
-    await _edit_or_send(
+    if await show_callback_screen(
         callback,
         f"✅ Источник сохранён: <b>{pay_label} → {coin_label}</b>\n\n"
         + _format_bc_menu_text(callback.from_user.id, exchange),
         get_settings_bc_menu_keyboard(),
-    )
+    ):
+        await state.set_state(SettingsStates.choosing_bc_section)
 
 
 @router.callback_query(SettingsStates.choosing_bybit_section, F.data.in_({"bybit_section_amount", "bybit_section_display"}))
@@ -401,7 +391,7 @@ async def cb_settings_bybit_section(callback: CallbackQuery, state: FSMContext):
         # → выбор суммы сделки
         max_amount = current.get("max_amount", 100000)
         amount_label = _format_amount_label(max_amount)
-        await _edit_or_send(
+        await show_callback_screen(
             callback,
             f"<b>{label} — сумма сделки</b>\n"
             f"Текущая: <b>{amount_label}</b>\n\n"
@@ -413,32 +403,32 @@ async def cb_settings_bybit_section(callback: CallbackQuery, state: FSMContext):
         mode = current.get("mode", "sequential")
         value = current.get("value", 10)
         current_desc = f"первые {value}" if mode == "sequential" else f"позиции {', '.join(str(v) for v in value)}"
-        await state.set_state(SettingsStates.choosing_mode)
-        await _edit_or_send(
+        if await show_callback_screen(
             callback,
             f"<b>{label} — выдача</b>\nТекущая настройка: {current_desc}\n\nВыберите режим отображения:",
             get_settings_mode_keyboard(),
-        )
+        ):
+            await state.set_state(SettingsStates.choosing_mode)
 
 
 @router.callback_query(SettingsStates.choosing_bybit_section, F.data == "bybit_amount_custom")
 async def cb_settings_bybit_amount_custom(callback: CallbackQuery, state: FSMContext):
     """Переходит к ручному вводу суммы сделки."""
     await callback.answer()
-    await state.set_state(SettingsStates.waiting_for_bybit_amount)
     data = await state.get_data()
     exchange = data.get("exchange", "bybit_1")
     current = settings_storage.get_exchange_settings(callback.from_user.id, exchange)
     current_label = _format_amount_label(current.get("max_amount", 100000))
     label = EXCHANGE_LABELS.get(exchange, exchange)
-    await _edit_or_send(
+    if await show_callback_screen(
         callback,
         f"<b>{label} — сумма сделки</b>\n"
         f"Текущая: <b>{current_label}</b>\n\n"
         f"Введите сумму в рублях (целое число, минимум 1000):\n"
         f"Например: <b>150000</b>",
         get_settings_input_keyboard(),
-    )
+    ):
+        await state.set_state(SettingsStates.waiting_for_bybit_amount)
 
 
 @router.callback_query(SettingsStates.choosing_bybit_section, F.data.startswith("bybit_amount_"))
@@ -461,7 +451,7 @@ async def cb_settings_bybit_amount(callback: CallbackQuery, state: FSMContext):
 
     amount_label = _format_amount_label(amount)
     await state.set_state(SettingsStates.choosing_bybit_section)
-    await _edit_or_send(
+    await show_callback_screen(
         callback,
         f"✅ Сумма сохранена: <b>{amount_label}</b>\n\n"
         + _format_bybit_menu_text(callback.from_user.id, exchange),
@@ -469,16 +459,15 @@ async def cb_settings_bybit_amount(callback: CallbackQuery, state: FSMContext):
     )
 
 
-@router.message(SettingsStates.waiting_for_bybit_amount)
+@router.message(SettingsStates.waiting_for_bybit_amount, ~F.text.startswith("/"))
 async def process_bybit_amount_value(message: Message, state: FSMContext):
     """Обрабатывает ввод произвольной суммы сделки для Bybit."""
     try:
         await message.delete()
-    except Exception:
+    except TelegramAPIError:
         pass
 
     data = await state.get_data()
-    settings_msg_id = data.get("settings_msg_id")
     exchange = data.get("exchange", "bybit_1")
 
     async def show_error(err: str):
@@ -486,17 +475,7 @@ async def process_bybit_amount_value(message: Message, state: FSMContext):
             "Введите сумму в рублях (целое число, минимум 1000):\n"
             "Например: <b>150000</b>"
         )
-        full = f"{err}\n\n{prompt}"
-        try:
-            await message.bot.edit_message_text(
-                chat_id=message.chat.id,
-                message_id=settings_msg_id,
-                text=full,
-                reply_markup=get_settings_input_keyboard(),
-                parse_mode="HTML",
-            )
-        except Exception:
-            await message.answer(full, reply_markup=get_settings_input_keyboard(), parse_mode="HTML")
+        await show_screen(message.bot, message.chat.id, f"{err}\n\n{prompt}", get_settings_input_keyboard())
 
     text = (message.text or "").strip()
     if not text.isdecimal() or int(text) < 1:
@@ -518,29 +497,18 @@ async def process_bybit_amount_value(message: Message, state: FSMContext):
         max_amount=amount,
     )
 
-    amount_label = _format_amount_label(amount) if amount % 1000 == 0 else f"{amount:,}".replace(",", " ")
-    await state.set_state(SettingsStates.choosing_bybit_section)
+    amount_label = _format_amount_label(amount)
     confirm_text = (
         f"✅ Сумма сохранена: <b>{amount_label} ₽</b>\n\n"
         + _format_bybit_menu_text(message.from_user.id, exchange)
     )
-    try:
-        await message.bot.edit_message_text(
-            chat_id=message.chat.id,
-            message_id=settings_msg_id,
-            text=confirm_text,
-            reply_markup=get_settings_bybit_menu_keyboard(),
-            parse_mode="HTML",
-        )
-    except Exception:
-        await message.answer(confirm_text, reply_markup=get_settings_bybit_menu_keyboard(), parse_mode="HTML")
+    if await show_screen(message.bot, message.chat.id, confirm_text, get_settings_bybit_menu_keyboard()):
+        await state.set_state(SettingsStates.choosing_bybit_section)
 
 
 @router.callback_query(SettingsStates.choosing_mode, F.data.in_({"mode_sequential", "mode_positions"}))
 async def cb_settings_mode(callback: CallbackQuery, state: FSMContext):
     mode = "sequential" if callback.data == "mode_sequential" else "positions"
-    await state.update_data(mode=mode)
-    await state.set_state(SettingsStates.waiting_for_value)
     await callback.answer()
 
     if mode == "sequential":
@@ -548,10 +516,12 @@ async def cb_settings_mode(callback: CallbackQuery, state: FSMContext):
     else:
         prompt = "Введите номера позиций через запятую.\nПример: <b>1, 3, 5, 7</b>"
 
-    await _edit_or_send(callback, prompt, get_settings_input_keyboard())
+    if await show_callback_screen(callback, prompt, get_settings_input_keyboard()):
+        await state.update_data(mode=mode)
+        await state.set_state(SettingsStates.waiting_for_value)
 
 
-@router.message(SettingsStates.waiting_for_value)
+@router.message(SettingsStates.waiting_for_value, ~F.text.startswith("/"))
 async def process_settings_value(message: Message, state: FSMContext):
     if not message.text:
         return
@@ -559,13 +529,11 @@ async def process_settings_value(message: Message, state: FSMContext):
     data = await state.get_data()
     exchange = data.get("exchange", "bybit_1")
     mode = data.get("mode", "sequential")
-    label = EXCHANGE_LABELS.get(exchange, exchange)
-    settings_msg_id = data.get("settings_msg_id")
 
     # Удаляем сообщение пользователя (убираем мусор из чата)
     try:
         await message.delete()
-    except Exception:
+    except TelegramAPIError:
         pass
 
     text = message.text.strip()
@@ -576,17 +544,7 @@ async def process_settings_value(message: Message, state: FSMContext):
             prompt = "Введите количество первых строк для отображения.\nПример: <b>15</b>"
         else:
             prompt = "Введите номера позиций через запятую.\nПример: <b>1, 3, 5, 7</b>"
-        full = f"{err}\n\n{prompt}"
-        try:
-            await message.bot.edit_message_text(
-                chat_id=message.chat.id,
-                message_id=settings_msg_id,
-                text=full,
-                reply_markup=get_settings_input_keyboard(),
-                parse_mode="HTML",
-            )
-        except Exception:
-            await message.answer(err, reply_markup=get_settings_input_keyboard(), parse_mode="HTML")
+        await show_screen(message.bot, message.chat.id, f"{err}\n\n{prompt}", get_settings_input_keyboard())
 
     payment = data.get("payment")  # None для Bybit
     coin = data.get("coin")        # None для Bybit
@@ -621,25 +579,13 @@ async def process_settings_value(message: Message, state: FSMContext):
 
     # После сохранения: BestChange → bc-меню, Bybit → bybit-меню
     if _is_bc(exchange):
-        await state.set_state(SettingsStates.choosing_bc_section)
+        next_state = SettingsStates.choosing_bc_section
         confirm_text = f"✅ Выдача сохранена: <b>{desc}</b>\n\n" + _format_bc_menu_text(message.from_user.id, exchange)
         reply_markup = get_settings_bc_menu_keyboard()
-    elif _is_bybit(exchange):
-        await state.set_state(SettingsStates.choosing_bybit_section)
+    else:
+        next_state = SettingsStates.choosing_bybit_section
         confirm_text = f"✅ Выдача сохранена: <b>{desc}</b>\n\n" + _format_bybit_menu_text(message.from_user.id, exchange)
         reply_markup = get_settings_bybit_menu_keyboard()
 
-    try:
-        await message.bot.edit_message_text(
-            chat_id=message.chat.id,
-            message_id=settings_msg_id,
-            text=confirm_text,
-            reply_markup=reply_markup,
-            parse_mode="HTML",
-        )
-    except Exception:
-        await message.answer(
-            confirm_text,
-            reply_markup=reply_markup,
-            parse_mode="HTML",
-        )
+    if await show_screen(message.bot, message.chat.id, confirm_text, reply_markup):
+        await state.set_state(next_state)

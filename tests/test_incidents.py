@@ -85,3 +85,35 @@ class IncidentTests(unittest.IsolatedAsyncioTestCase):
         other = IncidentMonitor(self.path, self.send, failure_threshold=1)
         await other.failure("antarctic", "network_timeout", now=10)
         self.assertTrue(other.needs_recovery("antarctic"))
+
+    async def test_bybit_warns_within_one_day_and_then_reports_expiry_without_duplicates(self):
+        expiry = 1796579976
+        await self.monitor.notify_bybit_session_expiry(expiry, now=expiry - 86401)
+        self.send.assert_not_awaited()
+
+        await self.monitor.notify_bybit_session_expiry(expiry, now=expiry - 86400)
+        self.assertIn("истечёт", self.send.call_args.args[0])
+        self.assertIn("06.12.2026 в 20:59 МСК", self.send.call_args.args[0])
+        restarted = IncidentMonitor(self.path, self.send)
+        await restarted.notify_bybit_session_expiry(expiry, now=expiry - 60)
+        self.assertEqual(self.send.await_count, 1)
+
+        await restarted.notify_bybit_session_expiry(expiry, now=expiry)
+        self.assertIn("истекла", self.send.call_args.args[0])
+        restarted = IncidentMonitor(self.path, self.send)
+        await restarted.notify_bybit_session_expiry(expiry, now=expiry + 60)
+        self.assertEqual(self.send.await_count, 2)
+
+        new_expiry = expiry + 86400 * 3
+        await restarted.notify_bybit_session_expiry(new_expiry, now=new_expiry - 86400)
+        self.assertEqual(self.send.await_count, 3)
+        self.assertIn("истечёт", self.send.call_args.args[0])
+
+    async def test_bybit_retries_failed_delivery_after_expiry_without_sending_old_warning(self):
+        self.send.side_effect = [OSError("Telegram down"), None]
+        await self.monitor.notify_bybit_session_expiry(100, now=100)
+        self.assertNotIn("bybit_session", self.monitor.states)
+        await self.monitor.notify_bybit_session_expiry(100, now=160)
+        await self.monitor.notify_bybit_session_expiry(100, now=220)
+        self.assertEqual(self.send.await_count, 2)
+        self.assertTrue(all("истекла" in call.args[0] for call in self.send.await_args_list))

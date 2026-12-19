@@ -19,6 +19,9 @@ class ReportPublisher:
         self._retry_at = {}
         self._pending = {}
 
+    def lock_for(self, chat_id):
+        return self._locks.setdefault(chat_id, asyncio.Lock())
+
     async def _pin_report(self, bot, chat_id, message_id, previous_id):
         await bot.pin_chat_message(chat_id=chat_id, message_id=message_id, disable_notification=True)
         self.storage.set_pinned(chat_id, message_id)
@@ -29,9 +32,13 @@ class ReportPublisher:
             except Exception as error:
                 # The new report is already visible, pinned and persisted.
                 logger.warning("source=telegram event=previous_pin_cleanup_deferred error_kind=%s", type(error).__name__)
+            else:
+                # The old report can host the menu after it has been unpinned.
+                if self.storage.get_menu(chat_id) in (None, message_id):
+                    self.storage.set_menu(chat_id, previous_id)
 
     async def update(self, bot, chat_id, text, *, verify_pin=False, message_id=None):
-        async with self._locks.setdefault(chat_id, asyncio.Lock()):
+        async with self.lock_for(chat_id):
             if time.monotonic() < self._retry_at.get(chat_id, 0):
                 return False
             try:

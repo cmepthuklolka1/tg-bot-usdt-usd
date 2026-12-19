@@ -25,6 +25,7 @@ REASONS = {
     "degraded": "Основной курс недоступен; используется явно обозначенный резервный курс.",
 }
 MANUAL = {"auth_rejected", "configuration_error", "storage_error"}
+BYBIT_EXPIRY_WARNING = timedelta(hours=24)
 
 
 class IncidentMonitor:
@@ -68,6 +69,29 @@ class IncidentMonitor:
         except Exception as error:
             logger.warning("source=notifications error_kind=%s", type(error).__name__)
             return False
+
+    async def notify_bybit_session_expiry(self, expires_at, *, now=None):
+        now = time.time() if now is None else now
+        if expires_at > now + BYBIT_EXPIRY_WARNING.total_seconds():
+            return
+
+        expired = expires_at <= now
+        phase = "expired" if expired else "warning"
+        source = "bybit_session"
+        async with self._lock:
+            previous = self.states.get(source, {})
+            notified = previous if previous.get("expires_at") == expires_at else {"expires_at": expires_at}
+            if notified.get(phase):
+                return
+            deadline = datetime.fromtimestamp(expires_at, timezone(timedelta(hours=3)))
+            when = deadline.strftime("%d.%m.%Y в %H:%M МСК")
+            verb = "истекла" if expired else "истечёт"
+            message = (f"⚠️ Сессия Bybit {verb} {when}.\n\n"
+                       "Войдите в Bybit и обновите config/bybit_session.json на ND3. "
+                       "Бот подхватит файл без перезапуска.")
+            if await self._send(message):
+                self.states[source] = {**notified, phase: True}
+                self._save()
 
     async def failure(self, source, kind, *, now=None):
         now = time.time() if now is None else now

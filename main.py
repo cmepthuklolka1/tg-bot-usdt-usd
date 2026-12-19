@@ -17,6 +17,7 @@ from src.services.incidents import monitor
 from src.services.publishing import publisher
 from src.services.reports import collector, recovery_task
 from src.services.antarctic import fetch_antarctic_quote
+from src.services.bybit_p2p import fetch_bybit_offers
 from src.services.cbrf import fetch_usd_rub_rate
 from src.utils.commands import set_bot_commands
 from src.utils.http import close_sessions
@@ -82,7 +83,11 @@ async def heartbeat_task():
 
 
 async def warm_sources():
-    await asyncio.gather(collector.get("cbrf", fetch_usd_rub_rate), collector.get("antarctic", fetch_antarctic_quote))
+    await asyncio.gather(
+        collector.get("cbrf", fetch_usd_rub_rate),
+        collector.get("antarctic", fetch_antarctic_quote),
+        collector.get("bybit", fetch_bybit_offers),
+    )
 
 
 async def main():

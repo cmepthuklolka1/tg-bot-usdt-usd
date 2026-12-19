@@ -25,7 +25,7 @@ class P2PItem(BaseModel):
     id: str
     nickName: str
     price: PositivePrice
-    quantity: NonnegativeAmount
+    lastQuantity: NonnegativeAmount
     minAmount: NonnegativeAmount
     maxAmount: NonnegativeAmount
     payments: list[str]

@@ -26,15 +26,17 @@ def get_admin_menu_keyboard() -> InlineKeyboardMarkup:
     ]
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
-def get_settings_exchange_keyboard() -> InlineKeyboardMarkup:
+def get_settings_exchange_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
     """Keyboard for choosing which exchange to configure."""
     buttons = [
         [InlineKeyboardButton(text="📈 BestChange-1", callback_data="settings_bestchange_1")],
         [InlineKeyboardButton(text="📈 BestChange-2", callback_data="settings_bestchange_2")],
         [InlineKeyboardButton(text="💰 Bybit P2P-1", callback_data="settings_bybit_1")],
         [InlineKeyboardButton(text="💰 Bybit P2P-2", callback_data="settings_bybit_2")],
-        [InlineKeyboardButton(text="◀️ Назад в меню", callback_data="back_to_main")],
     ]
+    if is_admin:
+        buttons.append([InlineKeyboardButton(text="🔐 Обновить Bybit", callback_data="bybit_session_update")])
+    buttons.append([InlineKeyboardButton(text="◀️ Назад в меню", callback_data="back_to_main")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 def get_settings_mode_keyboard() -> InlineKeyboardMarkup:

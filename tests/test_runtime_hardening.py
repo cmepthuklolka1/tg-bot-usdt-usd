@@ -41,7 +41,7 @@ class HtmlEscapingTests(unittest.TestCase):
                 id="1",
                 nickName="Seller <b> & Co",
                 price=100,
-                quantity=10,
+                lastQuantity=10,
                 minAmount=1000,
                 maxAmount=10000,
                 payments=["40"],
